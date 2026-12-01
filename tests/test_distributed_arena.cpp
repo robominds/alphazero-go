@@ -908,7 +908,8 @@ static void test_readmit_arena() {
     distributed_probe::reset();
 }
 
-// A session whose connection was lost (ssh exited with 255) while its
+// A session whose connection was lost (ssh exited with 255 and wrote its own message that
+// the connection failed) while its
 // machine still answers: after the second such session the engine retires
 // for the wave and waits, is readmitted, and plays games again. The
 // results never change.

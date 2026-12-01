@@ -88,7 +88,9 @@ design now also requires ssh's own message.*
     verification failure, a no-game timeout) is not one, even if ssh later
     exits 255 because it was stopped.
   - Only `SshTransport` sessions can have one; the subprocess and
-    in-process transports cannot (a test's fake remote may imitate one).
+    in-process transports in practice do not (the code is
+    transport-agnostic, but no such transport writes ssh's lines; a test's
+    fake remote may imitate one).
 - **Seeing the exit status.** Today a failed session stops its process
   before waiting for it, so a stopped ssh reports no exit status. After the
   stream reaches end of file (the process closed its output, so it is

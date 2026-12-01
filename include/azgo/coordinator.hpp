@@ -428,11 +428,13 @@ private:
     // for the generation, or (stop) the generation throws. When every
     // listed engine has retired, the fallback engine joins (and stays).
     // An engine retired because its machine was found unreachable (or not
-    // tried, its machine down at the start) waits: every readmit_seconds
+    // tried, its machine down at the start), or because its last failed
+    // session lost its connection (ssh exited with 255 and printed its own
+    // message that the connection failed), waits: every readmit_seconds
     // (0: never) its machine is probed, and once it answers with this build
     // (checkMachine) the engine is readmitted (GameQueue::readmit) and gets
     // two sessions again, the next attempt numbers; an engine retired while
-    // its machine answers stays retired. Records are merged by index;
+    // its machine answers, for any other failure, stays retired. Records are merged by index;
     // reports and assignment() say who played what.
     std::vector<GameRecord> playDynamic(int g, const std::string& networkPath, const Network& net,
                                         const SelfPlayConfig& sp, int games);
@@ -480,7 +482,7 @@ void useInProcessTransport(bool on);
 // Dynamic allocation: the engine's next `times` sessions fail (the
 // coordinator stops them) once they have returned `afterGames` games. With
 // connectionLost, each such failure is a lost connection, as if ssh had
-// exited with 255; without it, a failure of the engine itself. A call for
+// exited with 255 after its own message that the connection failed; without it, a failure of the engine itself. A call for
 // an engine that still has hooked sessions left adds its sessions after
 // them.
 void failSession(const std::string& engine, int times, int afterGames, bool connectionLost = false);

@@ -93,7 +93,8 @@ struct SliceError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 // A remote session's failure that was its connection's, not its program's
-// (ssh exited with 255: the link stalled or dropped).
+// (ssh exited with 255 and wrote its own message that the connection
+// failed: the link stalled or dropped).
 struct ConnectionLost : SliceError {
     using SliceError::SliceError;
 };

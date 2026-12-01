@@ -124,8 +124,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - the note contains `"retired"`;
     - the log does not contain `"readmitted"`;
     - the records equal `f.whole(1)`.
-  - `test_lost_connection_phase_end_not_delayed`: as `test_phase_end_not_delayed` (`slowProbe("fake/naive", 30)`), but with `failSession("fake/naive", 2, 1, true)` and no delay on local. Assert:
-    - the generation completes in well under 30 s;
+  - `test_lost_connection_phase_end_not_delayed`: as `test_phase_end_not_delayed`, but with `failSession("fake/naive", 2, 1, true)`, a local `delaySlice` of 1.5 s so the remote fails twice before the games run out, and `slowProbe("fake/naive", 8)`. Assert:
+    - the generation completes in < 6 s (not the probe's 8 s), with the engine retired for a lost connection;
     - the log does not contain `"readmitted"`.
 
   In `tests/test_distributed_arena.cpp`, add `test_arena_readmit_after_lost_connection`, modelled on the arena readmission test near line 880. Use `failSession(..., true)` while the machine stays reachable. Assert:

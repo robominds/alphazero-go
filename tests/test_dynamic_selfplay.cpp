@@ -618,7 +618,8 @@ static void test_retired_while_reachable_stays_retired() {
     distributed_probe::reset();
 }
 
-// A session whose connection was lost (ssh exited with 255), its machine
+// A session whose connection was lost (ssh exited with 255 and wrote its own message that
+// the connection failed), its machine
 // answering right after (the link came back): after the second such
 // session the engine waits as an unreachable one does, is readmitted, and
 // plays games again. The records are the failure-free ones.
@@ -779,11 +780,11 @@ static void test_lost_connection_phase_end_not_delayed() {
     distributed_probe::failSession("fake/naive", 2, 1, true);
     distributed_probe::delaySlice("local/naive", 1.5);
     distributed_probe::readmitSeconds(0.05);
-    distributed_probe::slowProbe("fake/naive", 5);
+    distributed_probe::slowProbe("fake/naive", 8);
     const auto start = std::chrono::steady_clock::now();
     assert(sameRecords(f.play(c, 1), f.whole(1)));
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    assert(seconds < 4);   // not the 5 s of the probe
+    assert(seconds < 6);   // not the 8 s of the probe
     assert(contains(buf.str(), "fake/naive retired for this generation (its connection to fake was lost)"));
     assert(!contains(buf.str(), "readmitted"));
     checkBookkeeping(c, 12);

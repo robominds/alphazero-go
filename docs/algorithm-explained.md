@@ -1877,7 +1877,7 @@ std::vector<GameRecord> Coordinator::play(int g, const std::string& networkPath,
     return records;
 }
 ```
-*src/coordinator.cpp:984 — `Coordinator::play` (abridged)*
+*src/coordinator.cpp:1005 — `Coordinator::play` (abridged)*
 
 A run with several engines is therefore reproducible given which engine
 played each game, and it resumes byte for byte. The run's manifest,
@@ -2980,7 +2980,7 @@ GenerationStats Trainer::runPipelined() {
     /* ... */
 }
 ```
-*src/trainer.cpp:1333 — `Trainer::runPipelined` (abridged)*
+*src/trainer.cpp:1341 — `Trainer::runPipelined` (abridged)*
 
 A crash anywhere in an iteration loses that iteration's work, both
 halves, and the redo starts from exactly the committed state: the same
@@ -3341,14 +3341,14 @@ see again in place.
 | Bradley-Terry Elo with a virtual draw | `fitBradleyTerry` — `src/elo.cpp:113` |
 | Wilson intervals | `wilsonInterval` — `src/elo.cpp:184` |
 | `log.csv` rating vs. the `elo.csv` refit | `ratingAtOrBefore`, `eloCsv` — `src/trainer.cpp:162, 135` |
-| One generation | `Trainer::runSequential`, `Trainer::trainAndRate` — `src/trainer.cpp:1157, 889` |
-| Pipelined generations | `Trainer::runPipelined`, `Trainer::playAhead` — `src/trainer.cpp:1333, 1295`; `Coordinator::startPhaseOn`, `Coordinator::prepareMachine` — `src/coordinator.cpp:355, 664` |
+| One generation | `Trainer::runSequential`, `Trainer::trainAndRate` — `src/trainer.cpp:1165, 897` |
+| Pipelined generations | `Trainer::runPipelined`, `Trainer::playAhead` — `src/trainer.cpp:1341, 1303`; `Coordinator::startPhaseOn`, `Coordinator::prepareMachine` — `src/coordinator.cpp:376, 685` |
 | Seed derivation | `deriveSeed` — `src/rng.cpp:27` |
 | Work sharing by index | `parallelFor` — `src/parallel.cpp:14` |
 | Training on a thread pool, bit for bit | `ThreadPool::run`, `parallelRanges` — `src/parallel.cpp:147, 195`; `gemmColumnBlock` — `src/backend.cpp:228` |
 | Atomic, durable writes | `writeFileAtomically`, `syncFd` — `src/serialize.cpp:196, 185` |
 | Training state and resume | `saveTrainingState` — `src/run_state.cpp:49`; `Trainer::resume` — `src/trainer.cpp:611` |
-| Self-play on several engines and machines | `assignGames` — `src/engines.cpp:118`; `Coordinator::play`, `Coordinator::playDynamic` — `src/coordinator.cpp:984, 1814` |
+| Self-play on several engines and machines | `assignGames` — `src/engines.cpp:118`; `Coordinator::play`, `Coordinator::playDynamic` — `src/coordinator.cpp:1005, 1949` |
 | Dynamic allocation: one queue per generation | `GameQueue::take`, `GameQueue::inTime` — `src/game_queue.cpp:85, 57`; `dynamicWorkers` — `src/engines.cpp:363`; `playSelfPlayQueue` — `src/selfplay_slice.cpp:93` |
 | Inspecting a position | `printHeatMap` and `main` — `apps/analyze.cpp:81, 121` |
 

@@ -117,11 +117,11 @@ std::uintmax_t logSize(const std::string& log) {
     return ec ? 0 : size;
 }
 
-// What a log gained since it was `offset` bytes long (all of it, should it
-// be shorter now).
+// What a log gained since it was `offset` bytes long (nothing, should it
+// be shorter now: it was replaced, and none of it is this session's).
 std::string logSince(const std::string& log, std::uintmax_t offset) {
+    if (offset > logSize(log)) return "";
     std::ifstream in(log, std::ios::binary);
-    if (offset > logSize(log)) offset = 0;
     in.seekg(static_cast<std::streamoff>(offset));
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
@@ -2539,12 +2539,12 @@ public:
         thread_ = std::thread([this, job, backend, workers, batch] {
             std::ostringstream err;
             status_ = runStreamJob(job, backend, workers, batch, toChild_[0], fromChild_[1], err);
-            finished_ = true;
             if (!log_.empty()) {
                 std::ofstream out(log_, std::ios::app | std::ios::binary);
                 out << err.str();
             }
             close(fromChild_[1]);   // our reader's end of file
+            finished_ = true;       // after everything wait() joins on
         });
     }
     ~InProcessChannel() override {
