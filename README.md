@@ -645,8 +645,8 @@ self-play's rules: a failed session's games in flight go back to the
 queue, and the session is retried once. After that the engine retires for
 the rest of the wave (`note: generation 12 arena wave 1: pc/cuda retired
 for this wave (...)`), and the next wave tries it again; if its machine
-was found unreachable, it is readmitted within the wave once the machine
-answers (see Readmission below). With every listed engine retired the
+was found unreachable or its connection was lost, it is readmitted within
+the wave once the machine answers (see Readmission below). With every listed engine retired the
 fallback engine joins; with `selfplay_fallback = stop` the wave throws.
 Waves stay sequential, since the promotion wave depends on the first. The
 merge, `matchResult` and the gating decision are as for static waves.
@@ -687,8 +687,8 @@ restart) and come back an hour later. In a dynamic phase (dynamic
 self-play or a dynamic arena wave), a remote engine whose machine was
 found unreachable waits instead of sitting out the phase. That is an
 engine retired after a failed session and a probe that found its machine
-gone, or one not tried because its machine was down when the phase
-started. Every `readmit_seconds` (default 300) its machine is probed, on a
+gone, one whose last session lost its connection (below), or one not
+tried because its machine was down when the phase started. Every `readmit_seconds` (default 300) its machine is probed, on a
 thread of its own. When it answers, `selfplay --version` there must report
 this build and `selfplay --fingerprint` must accept the engine's backend.
 Then the engine is readmitted:

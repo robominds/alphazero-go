@@ -688,6 +688,55 @@ static void test_lost_connection_readmit_off() {
     distributed_probe::reset();
 }
 
+// What makes a lost connection, through a real process: a stream that
+// ends before the generation (end of file) and whose process exits with
+// 255, as ssh does when its connection fails. The fake remote's binary is
+// a script that, while `broken` exists, exits at once with `status` on
+// --stream; it is removed once the engine retires. With 255 the engine
+// waits and is readmitted; with 1 (selfplay's own failure) it stays
+// retired. The records are the failure-free ones either way.
+static void test_lost_connection_by_exit_status() {
+    for (int status : {255, 1}) {
+        Fixture f("lost_exit_" + std::to_string(status));
+        const std::string broken = (f.dir / "broken").string();
+        const std::string script = (f.dir / "selfplay_fake").string();
+        {
+            std::ofstream out(script);
+            out << "#!/bin/sh\n"
+                   "for a in \"$@\"; do [ \"$a\" = --stream ] && [ -e '"
+                << broken << "' ] && exit " << status << "; done\n"
+                << "exec '" << AZGO_SELFPLAY_EXE << "' \"$@\"\n";
+        }
+        std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+        applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+        SharedLog buf;
+        std::ostream log(&buf);
+        Coordinator c(f.cfg, f.runDir(),
+                      parseHostsText("fake exe=" + script + " workdir=" + (f.dir / "remote_fake").string() + "\n", "h"),
+                      &log);
+        c.preflight();
+        std::ofstream(broken).put('x');
+        distributed_probe::delaySlice("local/naive", 3);
+        distributed_probe::readmitSeconds(0.05);
+        const std::string retired = status == 255
+                                        ? "fake/naive retired for this generation (its connection to fake was lost)"
+                                        : "fake/naive retired for this generation (fake: selfplay ended before the "
+                                          "generation did)";
+        std::thread back([&] {
+            buf.await(retired);
+            std::filesystem::remove(broken);
+        });
+        assert(sameRecords(f.play(c, 1), f.whole(1)));
+        back.join();
+        if (status == 255) checkBookkeeping(c, 12);   // with 1 the engine never said hello
+        assert(count(buf.str(), "fake/naive's stream failed (fake: selfplay ended before the generation did)") >= 2);
+        assert(contains(buf.str(), retired));
+        assert(contains(buf.str(), "fake/naive readmitted (machine answered again)") == (status == 255));
+        if (status == 255) assert(c.reports()[1].slice.count > 0);
+        distributed_probe::reset();
+    }
+}
+
 // A slow readmission probe after a lost connection does not hold the
 // phase up: the generation ends with its last game. The local engine
 // starts late, so the remote fails twice and waits before the games run out.
@@ -897,6 +946,7 @@ int main() {
     test_lost_then_engine_failure_retires();
     test_lost_connection_readmit_off();
     test_lost_connection_phase_end_not_delayed();
+    test_lost_connection_by_exit_status();
     test_readmit_fingerprint_change();
     std::printf("test_dynamic_selfplay: OK\n");
     return 0;
