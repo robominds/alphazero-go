@@ -469,10 +469,13 @@ void setRemoteBuildId(const std::string& id);
 void delaySlice(const std::string& engine, double seconds);
 // Machines without ssh run slices with InProcessTransport, not as processes.
 void useInProcessTransport(bool on);
-// Dynamic allocation: the engine's next `times` sessions fail (as a dropped
-// connection: the coordinator stops them) once they have returned
-// `afterGames` games.
-void failSession(const std::string& engine, int times, int afterGames);
+// Dynamic allocation: the engine's next `times` sessions fail (the
+// coordinator stops them) once they have returned `afterGames` games. With
+// connectionLost, each such failure is a lost connection, as if ssh had
+// exited with 255; without it, a failure of the engine itself. A call for
+// an engine that still has hooked sessions left adds its sessions after
+// them.
+void failSession(const std::string& engine, int times, int afterGames, bool connectionLost = false);
 // Dynamic allocation: generation g's games are played as the list says
 // (engine names, one per game; a name stands for the first engine item of
 // that name), to replay a recorded assignment.

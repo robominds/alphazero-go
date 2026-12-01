@@ -908,6 +908,34 @@ static void test_readmit_arena() {
     distributed_probe::reset();
 }
 
+// A session whose connection was lost (ssh exited with 255) while its
+// machine still answers: after the second such session the engine retires
+// for the wave and waits, is readmitted, and plays games again. The
+// results never change.
+static void test_arena_readmit_after_lost_connection() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62), c(tinyNet(), 63);
+    const ArenaConfig cfg = tinyArena();
+    const std::vector<ArenaMatchSpec> wave = roundWave(a, b, c);
+    Dir dir("dynamic_readmit_lost");
+    SharedLog buf;
+    std::ostream log(&buf);
+    distributed_probe::useInProcessTransport(true);
+    Coordinator coordinator(dynamicConfig("local/naive:1, fake/naive:1"), dir.file("run"), fakeHosts(dir), &log);
+    coordinator.preflight();
+    coordinator.beginArena(3);
+    distributed_probe::failSession("fake/naive", 2, 1, true);
+    distributed_probe::delaySlice("local/naive", 3);
+    distributed_probe::readmitSeconds(0.05);
+    const std::vector<MatchResult> results = coordinator.playArena(wave, cfg);
+    checkWave(coordinator, results, wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 14);
+    assert(contains(buf.str(), "note: generation 3 arena wave 1: fake/naive retired for this wave "
+                               "(its connection to fake was lost)"));
+    assert(contains(buf.str(), "note: generation 3 arena wave 1: fake/naive readmitted (machine answered again); "));
+    assert(contains(coordinator.arenaReports()[1].note, "readmitted 1 time"));
+    distributed_probe::reset();
+}
+
 static std::vector<std::string> lines(const std::string& text) {
     std::vector<std::string> out;
     std::istringstream in(text);
@@ -1026,6 +1054,7 @@ int main() {
     test_dynamic_arena_two_waves();
     test_dynamic_arena_failures();
     test_readmit_arena();
+    test_arena_readmit_after_lost_connection();
     test_dynamic_arena_manifests();
     test_calibration_wave_dynamic();
     std::printf("test_distributed_arena: OK\n");

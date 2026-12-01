@@ -92,6 +92,11 @@ struct SliceStats {
 struct SliceError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+// A remote session's failure that was its connection's, not its program's
+// (ssh exited with 255: the link stalled or dropped).
+struct ConnectionLost : SliceError {
+    using SliceError::SliceError;
+};
 
 // Everything that determines a slice's games, as exact bits: games
 // [first, first + count) of `generation` of the run seeded `seed`, on a

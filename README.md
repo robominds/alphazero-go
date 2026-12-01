@@ -536,8 +536,10 @@ go back to the queue and are played by every engine still running; the
 games it already returned are kept. The stream is retried once. Then,
 with `selfplay_fallback = local`, the engine retires for the rest of the
 generation (the next generation tries the machine again), unless its
-machine was found unreachable: then it waits to be readmitted when the
-machine answers again (see Readmission below). With `stop` the
+machine was found unreachable or its connection was lost (ssh exited with
+255: the link stalled or dropped, whatever a probe finds right after):
+then it waits to be readmitted when the machine answers again (see
+Readmission below). With `stop` the
 generation ends uncommitted. The fallback engine (the first `local/...`
 item, or `local/<backend>` when the list has none) joins the queue only
 when every listed engine has retired. The hosts file's `timeout` means,
@@ -712,6 +714,19 @@ removed. The details:
 - An engine retired after two failed sessions while its machine still
   answered (a crash loop, a silent stream, a refused network) stays retired
   for the phase: probing would readmit it at once and repeat the failure.
+- An engine whose last failed session lost its connection (its ssh exited
+  with 255 after the stream ended or a write to it failed: the link
+  stalled or dropped) waits as an unreachable one does, even when a probe
+  right after finds the machine answering
+  ([design](docs/superpowers/specs/2026-11-30-connection-loss-readmission-design.md)):
+
+  ```
+  note: generation 12: pc/cuda retired for this generation (its connection to pc was lost); ...
+  ```
+
+  A failure of `selfplay` itself (a crash, a bad frame, a silent stream)
+  still retires it for the phase, even after a lost connection: the last
+  failure decides.
 - Probes stop as soon as every game of the phase is back or the run stops,
   and a slow probe never holds up the phase's end.
 - The fallback engine, if every listed engine had retired and it joined,
@@ -2072,6 +2087,9 @@ python3 tools/plot_elo.py "9×9 before the pass fix=docs/results/passbug/9x9-mai
 - [`docs/superpowers/specs/2026-11-19-streamed-arena-and-readmission-design.md`](docs/superpowers/specs/2026-11-19-streamed-arena-and-readmission-design.md)
   and [`docs/superpowers/plans/2026-11-19-streamed-arena-and-readmission.md`](docs/superpowers/plans/2026-11-19-streamed-arena-and-readmission.md)
   — dynamic arena waves from one streamed queue, and readmission of machines that come back mid-phase.
+- [`docs/superpowers/specs/2026-11-30-connection-loss-readmission-design.md`](docs/superpowers/specs/2026-11-30-connection-loss-readmission-design.md)
+  and [`docs/superpowers/plans/2026-11-30-connection-loss-readmission.md`](docs/superpowers/plans/2026-11-30-connection-loss-readmission.md)
+  — readmission after a lost connection (ssh's exit 255), whatever a probe finds right after.
 
 `python3 tools/check_citations.py` checks that every `file:line` citation
 in both explainers still points at the quoted definition.

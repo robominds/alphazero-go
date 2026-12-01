@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -242,9 +243,10 @@ struct ProbeFail {
 };
 std::map<std::string, ProbeFail> gFailures;
 struct ProbeSession {
-    int times = 0, afterGames = 0;
+    int afterGames = 0;
+    bool connectionLost = false;
 };
-std::map<std::string, ProbeSession> gSessionFailures;
+std::map<std::string, std::deque<ProbeSession>> gSessionFailures;   // each engine's hooked sessions, in order
 std::map<int, std::vector<std::string>> gForced;   // generation -> engine of each game
 constexpr double kEndTimeout = 120;   // a session's longest wait after `end`
 double gEndTimeout = kEndTimeout;
@@ -281,13 +283,15 @@ bool probeInProcess() {
     return gInProcess;
 }
 // Whether this session of the engine is to fail once it has returned
-// `games` games (each session asks once, when it starts: -1 = no).
-int probeSessionFailure(const std::string& engine) {
+// afterGames games (each session asks once, when it starts: -1 = no), and
+// whether as a lost connection.
+ProbeSession probeSessionFailure(const std::string& engine) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     auto it = gSessionFailures.find(engine);
-    if (it == gSessionFailures.end() || it->second.times <= 0) return -1;
-    --it->second.times;
-    return it->second.afterGames;
+    if (it == gSessionFailures.end() || it->second.empty()) return {-1, false};
+    const ProbeSession next = it->second.front();
+    it->second.pop_front();
+    return next;
 }
 double probeEndTimeout() {
     std::lock_guard<std::mutex> lock(gProbeMutex);
@@ -1279,7 +1283,8 @@ struct Coordinator::DynamicPhase {
     }
 
     // ---- a remote engine: sessions, retried once, then retired; readmitted
-    // once its machine, found unreachable, answers again ----
+    // once its machine, found unreachable or its connection lost, answers
+    // again ----
     void runRemote(size_t k) {
         Engine& e = engines[k];
         const std::string log = logPath(e);
@@ -1297,13 +1302,17 @@ struct Coordinator::DynamicPhase {
             out << "azgo: " << text << "\n";
         };
         std::string reason;
-        // Whether the machine was found unreachable: only then does a
-        // retired engine wait to be readmitted.
+        // Whether the machine was found unreachable, or the last session's
+        // connection was lost: only then does a retired engine wait to be
+        // readmitted.
         bool gone = false;
         // Two sessions, the next attempt numbers: true once one ended well
         // (or every game is back), false after two failures or a failure
-        // after which the machine did not answer.
+        // after which the machine did not answer. After two failures the
+        // last decides: a lost connection counts as the machine gone,
+        // whatever the probe found.
         auto twoSessions = [&] {
+            bool lost = false;   // the last failure was a lost connection
             for (int tries = 0; tries < 2; ++tries) {
                 const int attempt = ++e.attempts;
                 try {
@@ -1311,29 +1320,37 @@ struct Coordinator::DynamicPhase {
                     return true;
                 } catch (const SliceCancelled&) {
                     throw;
+                } catch (const ConnectionLost& ex) {
+                    reason = ex.what();
+                    lost = true;
                 } catch (const std::exception& ex) {
                     reason = ex.what();
-                    failed = true;
-                    logLine("stream, attempt " + std::to_string(attempt) + " failed: " + reason);
-                    int requeued;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        // Every game is back and verified: what failed was
-                        // only the stream's ending, which changes nothing.
-                        if (queue->done()) return true;
-                        ++e.failedSessions;
-                        e.why = reason;
-                        requeued = e.requeued;
-                    }
-                    note(e.spec.name() + "'s stream failed (" + reason + "); its games in flight return to "
-                         "the queue (" + std::to_string(requeued) + " so far)");
-                    if (stop) throw SliceCancelled();
-                    if (!checkReachable()) {
-                        reason = e.spec.machine + " unreachable";
-                        gone = true;
-                        return false;
-                    }
+                    lost = false;
                 }
+                failed = true;
+                logLine("stream, attempt " + std::to_string(attempt) + " failed: " + reason);
+                int requeued;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    // Every game is back and verified: what failed was
+                    // only the stream's ending, which changes nothing.
+                    if (queue->done()) return true;
+                    ++e.failedSessions;
+                    e.why = reason;
+                    requeued = e.requeued;
+                }
+                note(e.spec.name() + "'s stream failed (" + reason + "); its games in flight return to "
+                     "the queue (" + std::to_string(requeued) + " so far)");
+                if (stop) throw SliceCancelled();
+                if (!checkReachable()) {
+                    reason = e.spec.machine + " unreachable";
+                    gone = true;
+                    return false;
+                }
+            }
+            if (lost) {
+                reason = "its connection to " + e.spec.machine + " was lost";
+                gone = true;
             }
             return false;
         };
@@ -1463,13 +1480,14 @@ struct Coordinator::DynamicPhase {
         MachineCheck check;
     };
 
-    // Engine k, retired with its machine found unreachable, waits for the
-    // machine: a probe every readmit_seconds. True once the machine answers
-    // with this build and runs the engine's backend (its fingerprint now in
-    // `fingerprint`); false as soon as the phase is over (every game back, a
-    // failure, or cancel()), even with a probe outstanding. A machine that
-    // answers but cannot have the engine back (another build, or its
-    // backend refused) is noted once, until a probe finds otherwise.
+    // Engine k, retired with its machine found unreachable or its connection
+    // lost, waits for the machine: a probe every readmit_seconds. True once
+    // the machine answers with this build and runs the engine's backend (its
+    // fingerprint now in `fingerprint`); false as soon as the phase is over
+    // (every game back, a failure, or cancel()), even with a probe
+    // outstanding. A machine that answers but cannot have the engine back
+    // (another build, or its backend refused) is noted once, until a probe
+    // finds otherwise.
     bool awaitMachine(size_t k, std::string& fingerprint) {
         const Engine& e = engines[k];
         const double spacing = probeReadmitSeconds(c.cfg_.readmitSeconds);
@@ -1549,7 +1567,8 @@ struct Coordinator::DynamicPhase {
 
     // One session of remote engine k: start to `end`, or a SliceError after
     // its games in flight went back to the queue and its files and process
-    // are gone.
+    // are gone (a ConnectionLost when ssh, after the stream's end of file
+    // or a failed write, exited with 255).
     void session(size_t k, int attempt) {
         Engine& e = engines[k];
         // After a readmission every game may be back by the time the session
@@ -1573,14 +1592,24 @@ struct Coordinator::DynamicPhase {
         const std::string localJob = workDir + "/" + base + ".job";
         const std::string remoteJob = dir + "/" + base + ".job";
         const std::string pattern = c.runId_ + "/" + base + ".job";
-        const int failAfter = probeSessionFailure(e.spec.name());
+        const ProbeSession hook = probeSessionFailure(e.spec.name());
+        const int failAfter = hook.afterGames;
 
+        // What the session's first failure was: the stream's end of file or
+        // a failed write (the link may be what failed: the process is given
+        // a moment to exit by itself, so its status tells), the test hook's
+        // lost connection, or anything else.
+        enum class FailKind { Other, Link, HookLost };
         std::mutex failMutex;
         std::string failure;   // the first failure of this session
+        FailKind failKind = FailKind::Other;
         std::atomic<bool> failed{false};
-        auto fail = [&](const std::string& why) {
+        auto fail = [&](const std::string& why, FailKind kind = FailKind::Other) {
             std::lock_guard<std::mutex> lock(failMutex);
-            if (!failed) failure = why;
+            if (!failed) {
+                failure = why;
+                failKind = kind;
+            }
             failed = true;
             std::lock_guard<std::mutex> wakeLock(mutex);
             wake.notify_all();
@@ -1639,7 +1668,7 @@ struct Coordinator::DynamicPhase {
                     continue;
                 }
                 if (n == 0) {
-                    if (!endSeen) fail("selfplay ended before the " + scope + " did");
+                    if (!endSeen) fail("selfplay ended before the " + scope + " did", FailKind::Link);
                     return;
                 }
                 lastFrame = now();
@@ -1664,9 +1693,14 @@ struct Coordinator::DynamicPhase {
                         } else {
                             throw SliceError(std::string("stream: an unexpected '") + frame + "' frame");
                         }
-                        if (failAfter >= 0 && returned >= failAfter && helloSeen)
+                        if (failAfter >= 0 && returned >= failAfter && helloSeen) {
+                            if (hook.connectionLost) throw ConnectionLost("the connection dropped (test)");
                             throw SliceError("the connection dropped (test)");
+                        }
                     }
+                } catch (const ConnectionLost& ex) {
+                    fail(ex.what(), FailKind::HookLost);
+                    return;
                 } catch (const std::exception& ex) {
                     fail(ex.what());
                     return;
@@ -1677,11 +1711,12 @@ struct Coordinator::DynamicPhase {
         // The feeder (this thread): keeps the session's games in flight at
         // its concurrency, and says `end` once every game is back.
         {
+            const std::string cannotWrite = "cannot write to selfplay (the connection is gone)";
             std::unique_lock<std::mutex> lock(mutex);
             while (!stop && !failed) {
                 if (queue->done()) {
                     lock.unlock();
-                    if (!channel->send("end\n")) fail("cannot write to selfplay (the connection is gone)");
+                    if (!channel->send("end\n")) fail(cannotWrite, FailKind::Link);
                     ended = true;
                     lock.lock();
                     break;
@@ -1694,19 +1729,29 @@ struct Coordinator::DynamicPhase {
                     }
                 if (!commands.empty()) {
                     lock.unlock();
-                    if (!channel->send(commands)) fail("cannot write to selfplay (the connection is gone)");
+                    if (!channel->send(commands)) fail(cannotWrite, FailKind::Link);
                     lock.lock();
                     continue;
                 }
                 wake.wait_for(lock, std::chrono::duration<double>(kDynamicPoll));
             }
         }
-        if (!ended || failed || stop) channel->stop();
+        auto kindOfFailure = [&] {
+            std::lock_guard<std::mutex> lock(failMutex);
+            return failKind;
+        };
+        // A link's failure leaves the process to end by itself (below);
+        // any other failure, or the phase's stop, stops it at once.
+        if (stop || (failed && kindOfFailure() != FailKind::Link)) channel->stop();
         reader.join();
         // The reader can fail after the look above (a session silent after
-        // `end`), and the phase can stop: either way the process is
-        // stopped, not waited for, as it may never end by itself.
-        if (failed || stop) channel->stop();
+        // `end`, or one whose output ends first), and the phase can stop.
+        // After end of file or a failed write the process has 5 s to exit
+        // by itself, so that its status (ssh's 255: the connection was
+        // lost) is known; otherwise, or after that, it is stopped, not
+        // waited for, as it may never end by itself.
+        if (stop || (failed && kindOfFailure() != FailKind::Link)) channel->stop();
+        else if (failed && !channel->exited(5.0)) channel->stop();
         const ProcessResult r = channel->wait();
         if (!failed && !stop && (!endSeen || r.exitCode != 0)) fail("selfplay " + brief(r));
         if (stop && !failed) {
@@ -1726,6 +1771,9 @@ struct Coordinator::DynamicPhase {
                 wake.notify_all();
             }
             cleanupSession(*t, pattern, remoteJob, localJob);
+            const FailKind kind = kindOfFailure();
+            if (kind == FailKind::HookLost || (kind == FailKind::Link && r.exitCode == 255))
+                throw ConnectionLost(e.spec.machine + ": " + failure);
             throw SliceError(e.spec.machine + ": " + failure);
         }
         t->remove({remoteJob});
@@ -2677,9 +2725,10 @@ void failSlice(const std::string& engine, int times, Fail mode) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     gFailures[engine] = {times, mode};
 }
-void failSession(const std::string& engine, int times, int afterGames) {
+void failSession(const std::string& engine, int times, int afterGames, bool connectionLost) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
-    gSessionFailures[engine] = {times, afterGames};
+    std::deque<ProbeSession>& hooked = gSessionFailures[engine];
+    for (int i = 0; i < times; ++i) hooked.push_back({afterGames, connectionLost});
 }
 void forceAssignment(int g, const std::vector<std::string>& engineOfGame) {
     std::lock_guard<std::mutex> lock(gProbeMutex);

@@ -618,6 +618,101 @@ static void test_retired_while_reachable_stays_retired() {
     distributed_probe::reset();
 }
 
+// A session whose connection was lost (ssh exited with 255), its machine
+// answering right after (the link came back): after the second such
+// session the engine waits as an unreachable one does, is readmitted, and
+// plays games again. The records are the failure-free ones.
+static void test_readmit_after_lost_connection() {
+    Fixture f("readmit_lost");
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    distributed_probe::useInProcessTransport(true);
+    SharedLog buf;
+    std::ostream log(&buf);
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake"), "h"), &log);
+    c.preflight();
+    distributed_probe::failSession("fake/naive", 2, 1, true);
+    distributed_probe::delaySlice("local/naive", 1.5);
+    distributed_probe::readmitSeconds(0.05);
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(contains(buf.str(),
+                    "note: generation 1: fake/naive retired for this generation (its connection to fake was lost)"));
+    assert(contains(buf.str(),
+                    "note: generation 1: fake/naive readmitted (machine answered again); it plays games again"));
+    const SliceReport& r = c.reports()[1];
+    assert(r.engine == "fake/naive" && contains(r.note, "2 failed streams") && contains(r.note, "readmitted 1 time"));
+    assert(r.slice.count > 2);   // more than the failed sessions returned
+    distributed_probe::reset();
+}
+
+// A lost connection, then a failure of the engine itself while its machine
+// answers: the last failure decides, and the engine retires for the
+// generation without waiting.
+static void test_lost_then_engine_failure_retires() {
+    Fixture f("lost_then_failure");
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    distributed_probe::useInProcessTransport(true);
+    SharedLog buf;
+    std::ostream log(&buf);
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake"), "h"), &log);
+    c.preflight();
+    distributed_probe::failSession("fake/naive", 1, 1, true);
+    distributed_probe::failSession("fake/naive", 1, 1);
+    distributed_probe::delaySlice("local/naive", 1.5);
+    distributed_probe::readmitSeconds(0.05);
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(contains(buf.str(), "fake/naive retired for this generation (fake: the connection dropped (test))"));
+    assert(!contains(buf.str(), "readmitted"));
+    distributed_probe::reset();
+}
+
+// readmit_seconds = 0: an engine whose connection was lost retires for the
+// generation, as before readmission.
+static void test_lost_connection_readmit_off() {
+    Fixture f("lost_readmit_off");
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    f.cfg.readmitSeconds = 0;
+    distributed_probe::useInProcessTransport(true);
+    SharedLog buf;
+    std::ostream log(&buf);
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake"), "h"), &log);
+    c.preflight();
+    distributed_probe::failSession("fake/naive", 2, 1, true);
+    distributed_probe::delaySlice("local/naive", 1.5);
+    distributed_probe::readmitSeconds(0.05);   // the spacing only: 0 still turns it off
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(contains(c.reports()[1].note, "retired") && !contains(buf.str(), "readmitted"));
+    assert(contains(buf.str(), "fake/naive retired for this generation (its connection to fake was lost)"));
+    distributed_probe::reset();
+}
+
+// A slow readmission probe after a lost connection does not hold the
+// phase up: the generation ends with its last game. The local engine
+// starts late, so the remote fails twice and waits before the games run out.
+static void test_lost_connection_phase_end_not_delayed() {
+    Fixture f("lost_slow_probe");
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    distributed_probe::useInProcessTransport(true);
+    SharedLog buf;
+    std::ostream log(&buf);
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake"), "h"), &log);
+    c.preflight();
+    distributed_probe::failSession("fake/naive", 2, 1, true);
+    distributed_probe::delaySlice("local/naive", 1.5);
+    distributed_probe::readmitSeconds(0.05);
+    distributed_probe::slowProbe("fake/naive", 30);
+    const auto start = std::chrono::steady_clock::now();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    assert(seconds < 15);   // not the 30 s of the probe
+    assert(contains(buf.str(), "fake/naive retired for this generation (its connection to fake was lost)"));
+    assert(!contains(buf.str(), "readmitted"));
+    checkBookkeeping(c, 12);
+    distributed_probe::reset();
+}
+
 // A machine back with another build: one note, however many probes find
 // it so, no readmission, and the generation completes.
 static void test_readmit_wrong_build() {
@@ -798,6 +893,10 @@ int main() {
     test_readmit_wrong_build();
     test_phase_end_not_delayed();
     test_readmit_off();
+    test_readmit_after_lost_connection();
+    test_lost_then_engine_failure_retires();
+    test_lost_connection_readmit_off();
+    test_lost_connection_phase_end_not_delayed();
     test_readmit_fingerprint_change();
     std::printf("test_dynamic_selfplay: OK\n");
     return 0;
