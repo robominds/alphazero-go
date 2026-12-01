@@ -84,9 +84,10 @@ after 60 s), and with the remote command's status otherwise.
   `readmit_seconds`, the same build and backend checks, the earlier
   sessions' processes and job files removed before the new session, and
   then two sessions again.
-- **Notes.** The retirement note for a lost connection reads "X retired for
-  this generation (its connection to M was lost); waiting for M to answer
-  again" (or "wave"). The readmission note is today's.
+- **Notes.** The retirement note is today's, with the reason "its
+  connection to M was lost": "X retired for this generation (its
+  connection to M was lost); the other engines play its games; ..." (or
+  "wave"). The readmission note is today's.
 - **Turned off** with `readmit_seconds = 0`, as readmission is: the engine
   then retires for the phase, as today.
 - **Tests.** A test hook makes a session's failure count as a lost
