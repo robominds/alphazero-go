@@ -393,6 +393,24 @@ static void test_child_process() {
         const ProcessResult r = missing.wait();
         assert(r.exitCode != 0);
     }
+    {   // ends by itself after closing its output: status known, not cancelled
+        ChildProcess lost({"sh", "-c", "exec 1>&-; sleep 0.2; exit 255"}, "");
+        char buf[8];
+        while (lost.receive(buf, sizeof buf, 5.0) != 0) {
+        }
+        assert(lost.exited(5.0));
+        const ProcessResult r = lost.wait();
+        assert(r.exitCode == 255 && !r.cancelled);
+    }
+    {   // still running: false within the timeout, and not stopped by it
+        ChildProcess sleeper({"sleep", "600"}, "");
+        const auto start = std::chrono::steady_clock::now();
+        assert(!sleeper.exited(0.2));
+        assert(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(150));
+        assert(!sleeper.exited(0.0));
+        sleeper.stop();
+        assert(sleeper.wait().cancelled);
+    }
 }
 
 // The real selfplay binary through the subprocess transport, and

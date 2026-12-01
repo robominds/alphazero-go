@@ -2452,6 +2452,7 @@ public:
         thread_ = std::thread([this, job, backend, workers, batch] {
             std::ostringstream err;
             status_ = runStreamJob(job, backend, workers, batch, toChild_[0], fromChild_[1], err);
+            finished_ = true;
             if (!log_.empty()) {
                 std::ofstream out(log_, std::ios::app | std::ios::binary);
                 out << err.str();
@@ -2495,12 +2496,22 @@ public:
         r.cancelled = stopped_;
         return r;
     }
+    bool exited(double timeoutSeconds) override {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(static_cast<long>(std::max(0.0, timeoutSeconds) * 1000));
+        while (!finished_) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    }
 private:
     int toChild_[2] = {-1, -1}, fromChild_[2] = {-1, -1};
     std::string log_;
     std::thread thread_;
     std::mutex mutex_;
     std::atomic<int> status_{-1};
+    std::atomic<bool> finished_{false};   // status_ is set
     std::atomic<bool> stopped_{false};
 };
 

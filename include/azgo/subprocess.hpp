@@ -87,6 +87,10 @@ public:
     virtual void stop() = 0;
     // Waits for the program to end and reaps it; once.
     virtual ProcessResult wait() = 0;
+    // Waits at most timeoutSeconds for the program to end by itself, never
+    // stopping it. True once it has ended: wait() then returns its status
+    // without blocking. It does not reap, so wait() still reaps once.
+    virtual bool exited(double timeoutSeconds) = 0;
 };
 
 // A child process with a pipe to its stdin and one from its stdout, its
@@ -107,6 +111,7 @@ public:
     long receive(char* buf, size_t size, double timeoutSeconds) override;
     void stop() override;
     ProcessResult wait() override;
+    bool exited(double timeoutSeconds) override;
     pid_t pid() const { return pid_; }
 private:
     pid_t pid_ = -1;

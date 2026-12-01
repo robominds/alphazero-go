@@ -359,6 +359,22 @@ ProcessResult ChildProcess::wait() {
     return result_;
 }
 
+bool ChildProcess::exited(double timeoutSeconds) {
+    if (waited_ || pid_ <= 0) return true;
+    const double deadline = monotonicSeconds() + std::max(0.0, timeoutSeconds);
+    for (;;) {
+        siginfo_t info;
+        std::memset(&info, 0, sizeof info);
+        const int w = waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
+        if (w == 0 && info.si_pid == pid_) return true;
+        if (w < 0 && errno != EINTR) return true;   // wait() reports the error
+        const double left = deadline - monotonicSeconds();
+        if (left <= 0) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            std::min<long>(kPollMillis, static_cast<long>(left * 1000) + 1)));
+    }
+}
+
 bool writeAll(int fd, const std::string& data) {
     sigset_t pipeOnly, old;
     sigemptyset(&pipeOnly);
