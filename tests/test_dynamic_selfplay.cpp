@@ -688,23 +688,52 @@ static void test_lost_connection_readmit_off() {
     distributed_probe::reset();
 }
 
+// ssh's own messages that its connection failed, at a line's start; not
+// a new connection's failure (a later command's), a normal close, or the
+// same words inside another program's line.
+static void test_ssh_lost_connection_lines() {
+    assert(sshConnectionLostIn("Read from remote host host.example: Operation timed out\n"
+                               "client_loop: send disconnect: Broken pipe\n"));
+    assert(sshConnectionLostIn("client_loop: send disconnect: Broken pipe\n"));
+    assert(sshConnectionLostIn("Timeout, server host.example not responding.\r\n"));
+    assert(sshConnectionLostIn("selfplay: game 3 played\nConnection to host.example closed by remote host."));
+    assert(!sshConnectionLostIn(""));
+    assert(!sshConnectionLostIn("ssh: connect to host host.example port 22: Operation timed out\n"));
+    assert(!sshConnectionLostIn("Connection to host.example closed.\n"));
+    assert(!sshConnectionLostIn("selfplay: Read from remote host host.example: Operation timed out\n"));
+    assert(!sshConnectionLostIn("  client_loop: send disconnect: Broken pipe\n"));
+    assert(!sshConnectionLostIn("libc++abi: terminating due to uncaught exception of type std::runtime_error\n"));
+}
+
 // What makes a lost connection, through a real process: a stream that
-// ends before the generation (end of file) and whose process exits with
-// 255, as ssh does when its connection fails. The fake remote's binary is
-// a script that, while `broken` exists, exits at once with `status` on
-// --stream; it is removed once the engine retires. With 255 the engine
-// waits and is readmitted; with 1 (selfplay's own failure) it stays
-// retired. The records are the failure-free ones either way.
+// ends before the generation (end of file), whose process exits with 255
+// after writing ssh's message that its connection failed. A process that
+// exits with 255 silently (a remote selfplay that died of a signal: ssh
+// exits so too) is selfplay's own failure, as is one exiting with 1. The
+// fake remote's binary is a script that, while `broken` exists, exits at
+// once on --stream; it is removed once the engine retires. Only the lost
+// connection waits and is readmitted. The records are the failure-free
+// ones in every case.
 static void test_lost_connection_by_exit_status() {
-    for (int status : {255, 1}) {
-        Fixture f("lost_exit_" + std::to_string(status));
+    struct Case {
+        const char* name;
+        int status;
+        bool message;
+    };
+    for (const Case& k : {Case{"lost", 255, true}, Case{"silent", 255, false}, Case{"exit1", 1, false}}) {
+        const bool lost = k.message;
+        Fixture f(std::string("lost_exit_") + k.name);
         const std::string broken = (f.dir / "broken").string();
         const std::string script = (f.dir / "selfplay_fake").string();
         {
             std::ofstream out(script);
             out << "#!/bin/sh\n"
                    "for a in \"$@\"; do [ \"$a\" = --stream ] && [ -e '"
-                << broken << "' ] && exit " << status << "; done\n"
+                << broken << "' ] && { "
+                << (k.message ? "echo 'Read from remote host host.example: Operation timed out' >&2; "
+                                "echo 'client_loop: send disconnect: Broken pipe' >&2; "
+                              : "")
+                << "exit " << k.status << "; }; done\n"
                 << "exec '" << AZGO_SELFPLAY_EXE << "' \"$@\"\n";
         }
         std::filesystem::permissions(script, std::filesystem::perms::owner_all);
@@ -718,21 +747,20 @@ static void test_lost_connection_by_exit_status() {
         std::ofstream(broken).put('x');
         distributed_probe::delaySlice("local/naive", 3);
         distributed_probe::readmitSeconds(0.05);
-        const std::string retired = status == 255
-                                        ? "fake/naive retired for this generation (its connection to fake was lost)"
-                                        : "fake/naive retired for this generation (fake: selfplay ended before the "
-                                          "generation did)";
+        const std::string retired = lost ? "fake/naive retired for this generation (its connection to fake was lost)"
+                                         : "fake/naive retired for this generation (fake: selfplay ended before the "
+                                           "generation did)";
         std::thread back([&] {
             buf.await(retired);
             std::filesystem::remove(broken);
         });
         assert(sameRecords(f.play(c, 1), f.whole(1)));
         back.join();
-        if (status == 255) checkBookkeeping(c, 12);   // with 1 the engine never said hello
+        if (lost) checkBookkeeping(c, 12);   // otherwise the engine never said hello
         assert(count(buf.str(), "fake/naive's stream failed (fake: selfplay ended before the generation did)") >= 2);
         assert(contains(buf.str(), retired));
-        assert(contains(buf.str(), "fake/naive readmitted (machine answered again)") == (status == 255));
-        if (status == 255) assert(c.reports()[1].slice.count > 0);
+        assert(contains(buf.str(), "fake/naive readmitted (machine answered again)") == lost);
+        if (lost) assert(c.reports()[1].slice.count > 0);
         distributed_probe::reset();
     }
 }
@@ -751,11 +779,11 @@ static void test_lost_connection_phase_end_not_delayed() {
     distributed_probe::failSession("fake/naive", 2, 1, true);
     distributed_probe::delaySlice("local/naive", 1.5);
     distributed_probe::readmitSeconds(0.05);
-    distributed_probe::slowProbe("fake/naive", 30);
+    distributed_probe::slowProbe("fake/naive", 5);
     const auto start = std::chrono::steady_clock::now();
     assert(sameRecords(f.play(c, 1), f.whole(1)));
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    assert(seconds < 15);   // not the 30 s of the probe
+    assert(seconds < 4);   // not the 5 s of the probe
     assert(contains(buf.str(), "fake/naive retired for this generation (its connection to fake was lost)"));
     assert(!contains(buf.str(), "readmitted"));
     checkBookkeeping(c, 12);
@@ -946,6 +974,7 @@ int main() {
     test_lost_then_engine_failure_retires();
     test_lost_connection_readmit_off();
     test_lost_connection_phase_end_not_delayed();
+    test_ssh_lost_connection_lines();
     test_lost_connection_by_exit_status();
     test_readmit_fingerprint_change();
     std::printf("test_dynamic_selfplay: OK\n");

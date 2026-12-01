@@ -454,6 +454,14 @@ int arenaWaveNetworks(const Config& cfg);
 // of its absolute path, so two runs of one name never share files.
 std::string runIdOf(const std::string& runDir);
 
+// Whether `text` (what a stream's log gained during one session) holds a
+// message of ssh's own client that its connection failed, at a line's
+// start: "Read from remote host ", "client_loop: ", "Timeout, server ", or
+// "Connection to ... closed by remote host". ssh exits with 255 both when
+// its connection fails and when the remote program dies of a signal; only
+// the first writes such a line, so this tells them apart.
+bool sshConnectionLostIn(const std::string& text);
+
 // Test hooks; a run's configuration can never reach them.
 namespace distributed_probe {
 // The next `times` attempts at the engine's remote slices fail: Exit as a

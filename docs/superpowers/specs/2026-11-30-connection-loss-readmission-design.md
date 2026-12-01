@@ -21,7 +21,17 @@ counted as "failing while its machine answers" and sat out the rest of a
 The instantaneous probe after a failure is the wrong signal for a network
 stall. The session's own ssh already says what happened: ssh exits with
 255 when the connection fails or dies (its ServerAlive check gives up
-after 60 s), and with the remote command's status otherwise.
+after 60 s), and with the remote command's status otherwise. But a remote
+command killed by a signal (a segfault, an abort) also makes ssh exit with
+255, and silently. When the connection fails, ssh writes its own message
+to stderr, which is the session's log (`Read from remote host ...:
+Operation timed out`, `client_loop: send disconnect: Broken pipe`).
+
+*Revised 2026-11-30, while implementing it: the first version took ssh's
+255 alone as exact. On the cluster, `ssh host 'exec sh -c "kill -SEGV
+$$"'` exits with 255 and prints nothing, so a crashing `selfplay` would
+have read as a lost connection and cycled every `readmit_seconds`. The
+design now also requires ssh's own message.*
 
 ## Goals
 
@@ -51,8 +61,10 @@ after 60 s), and with the remote command's status otherwise.
 
 ## Approaches considered
 
-- **Classify by ssh's exit status (chosen).** Exact: ssh's 255 means its
-  own failure, never the remote program's.
+- **Classify by ssh's exit status and its own message (chosen).** 255
+  alone is not exact: a remote program that dies of a signal gives 255 too,
+  with no message. ssh's client message that its connection failed is what
+  only a lost connection writes.
 - **Readmit every retired engine after a delay.** Simpler, but a broken
   engine cycles all phase (an anti-goal).
 - **More attempts before retiring.** Does not cover an outage of minutes.
@@ -61,10 +73,22 @@ after 60 s), and with the remote command's status otherwise.
 
 - **What counts as a lost connection.** A session failure is a *lost
   connection* when the session's stream process, ssh, exited with status
-  255. A session that failed for another reason first (a bad frame, a
-  verification failure, a no-game timeout) is not one, even if ssh later
-  exits 255 because it was stopped. Only `SshTransport` sessions can have
-  one; the subprocess and in-process transports cannot.
+  255 **and** wrote its own message that the connection failed into what
+  the session's log gained during the session. The log is shared (the
+  remote `selfplay`'s stderr, scp, the cleanup's ssh commands, probes), so
+  the session notes the log's length as the stream starts and reads only
+  what came after, once the process is reaped and before the cleanup
+  writes there. Only ssh client lines count, at a line's start: `Read from
+  remote host `, `client_loop: `, `Timeout, server `, and `Connection to
+  ... closed by remote host`.
+  - A remote death by signal also gives 255, with no message. It is
+    `selfplay`'s own failure, as is a 255 with a message not in that list.
+    Both retire the engine as today, which is the safe direction.
+  - A session that failed for another reason first (a bad frame, a
+    verification failure, a no-game timeout) is not one, even if ssh later
+    exits 255 because it was stopped.
+  - Only `SshTransport` sessions can have one; the subprocess and
+    in-process transports cannot (a test's fake remote may imitate one).
 - **Seeing the exit status.** Today a failed session stops its process
   before waiting for it, so a stopped ssh reports no exit status. After the
   stream reaches end of file (the process closed its output, so it is
@@ -95,7 +119,11 @@ after 60 s), and with the remote command's status otherwise.
   whose machine answers is readmitted and finishes games; without it, an
   engine failing twice stays retired (today's test still passes). The
   5 s exit grace is tested on `ChildProcess` with a child that exits with
-  255 just after closing its output.
+  255 just after closing its output. Through a real process (the subprocess
+  transport's fake remote), a stream that exits with 255 after writing an
+  ssh-style message is a lost connection; one that exits with 255 silently
+  is not. The message matcher is unit-tested with made-up lines and checked
+  against the logs of the 2026-11-29/30 stalls.
 
 ## Left to the builder
 

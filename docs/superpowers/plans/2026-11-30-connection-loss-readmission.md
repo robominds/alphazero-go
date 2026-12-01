@@ -4,9 +4,9 @@ Mark Castelluccio, 2026-11-30. Written with Claude Code (Claude Opus 5.5).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A dynamic-phase remote engine whose session died because its ssh connection was lost (ssh exit 255) waits for readmission instead of retiring for the phase, even when its machine answers at once.
+**Goal:** A dynamic-phase remote engine whose session died because its ssh connection was lost (ssh exit 255 with ssh's own message that the connection failed) waits for readmission instead of retiring for the phase, even when its machine answers at once.
 
-**Architecture:** `StreamChannel` gains a timed, non-stopping wait so a session that hit end of file can learn ssh's own exit status. `DynamicPhase::session()` then throws a new `ConnectionLost` (a `SliceError`) when that status is 255, and `runRemote`'s two-session loop sends an engine whose last failure was a `ConnectionLost` to today's `awaitMachine` path.
+**Architecture:** `StreamChannel` gains a timed, non-stopping wait so a session that hit end of file can learn ssh's own exit status. `DynamicPhase::session()` then throws a new `ConnectionLost` (a `SliceError`) when that status is 255 and the session's log gained one of ssh's connection-failure messages during the session, and `runRemote`'s two-session loop sends an engine whose last failure was a `ConnectionLost` to today's `awaitMachine` path.
 
 **Tech Stack:** C++17, CMake/CTest, assert-based tests in `tests/`.
 
@@ -100,7 +100,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 **Rules (from the spec):**
 - **What counts as a lost connection.** In `session()`, a failure is a lost connection when both of these hold:
   - the session's first failure was the end of file (`"selfplay ended before the " + scope + " did"`) or a failed write (`"cannot write to selfplay (the connection is gone)"`);
-  - after `channel->exited(5.0)`, `channel->wait()` reports `exitCode == 255`.
+  - after `channel->exited(5.0)`, `channel->wait()` reports `exitCode == 255`;
+  - *(revised 2026-11-30, see the spec)* the log gained one of ssh's own messages during the session. The session records the log's size just before `openStream`. After `wait()`, before `cleanupSession` writes to the log, it scans only the bytes after that offset with `sshConnectionLostIn` (declared in `coordinator.hpp`). That function matches lines that start with `Read from remote host `, `client_loop: `, `Timeout, server `, or `Connection to ` … ` closed by remote host`. A remote `selfplay` killed by a signal also gives 255, with no message, so a 255 without a match throws `SliceError`, as today.
   
   In that case, throw `ConnectionLost(e.spec.machine + ": " + failure)` where today's code throws `SliceError`. Other failures keep today's path, with `channel->stop()` at once, and throw `SliceError`. The hooked failure with `connectionLost` set throws `ConnectionLost` with today's test text, "the connection dropped (test)".
 - **Retiring or waiting.** In `runRemote`'s `twoSessions`, record whether each failure was a `ConnectionLost`. Catch `ConnectionLost` before `std::exception`. When the two sessions end with the machine answering and the **last** failure was a `ConnectionLost`, set:
@@ -136,7 +137,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 3: Implement.** Add `ConnectionLost`, the `failSession` queue, the classification in `session()` and the rule in `runRemote`. Keep `channel->stop()` before `wait()` on every path except the end-of-file and failed-write paths, which call `channel->exited(5.0)` first, then `stop()` if it returned false.
 
 - [ ] **Step 4: Update `README.md`.**
-  - In "When a remote fails", after "unless its machine was found unreachable", add "or its connection was lost (ssh exited with 255: the link stalled or dropped, whatever a probe finds right after)".
+  - In "When a remote fails", after "unless its machine was found unreachable", add "or its connection was lost (ssh exited with 255 and said its connection failed: the link stalled or dropped, whatever a probe finds right after)".
   - In Readmission's details list, add a bullet giving the note `pc/cuda16 retired for this generation (its connection to pc was lost)`. The bullet explains that the engine then waits as an unreachable one does, and that a failure of `selfplay` itself still retires it for the phase.
   - Cite the spec.
 

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -107,6 +108,22 @@ std::string lastLine(const std::string& log) {
     while (std::getline(in, line))
         if (!line.empty()) last = line;
     return last;
+}
+
+// How long a log is now (0 if it does not exist yet).
+std::uintmax_t logSize(const std::string& log) {
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(log, ec);
+    return ec ? 0 : size;
+}
+
+// What a log gained since it was `offset` bytes long (all of it, should it
+// be shorter now).
+std::string logSince(const std::string& log, std::uintmax_t offset) {
+    std::ifstream in(log, std::ios::binary);
+    if (offset > logSize(log)) offset = 0;
+    in.seekg(static_cast<std::streamoff>(offset));
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 // What happened to a process, without paths or hosts: what a fallback's
@@ -1568,7 +1585,7 @@ struct Coordinator::DynamicPhase {
     // One session of remote engine k: start to `end`, or a SliceError after
     // its games in flight went back to the queue and its files and process
     // are gone (a ConnectionLost when ssh, after the stream's end of file
-    // or a failed write, exited with 255).
+    // or a failed write, exited with 255 and said its connection failed).
     void session(size_t k, int attempt) {
         Engine& e = engines[k];
         // After a readmission every game may be back by the time the session
@@ -1616,6 +1633,7 @@ struct Coordinator::DynamicPhase {
         };
         std::unique_ptr<StreamChannel> channel;
         std::vector<std::string> remoteNets;
+        std::uintmax_t logStart = 0;   // the log's length as the stream starts
         try {
             if (stop || c.cancel_) throw SliceCancelled();
             remoteNets = c.prepareMachine(e.spec.machine, *t, networks);
@@ -1628,6 +1646,7 @@ struct Coordinator::DynamicPhase {
             if (m.inferenceBatch > 0) args.insert(args.end(), {"--inference-batch", std::to_string(m.inferenceBatch)});
             const double delay = probeDelay(e.spec.name());
             if (delay > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay));
+            logStart = logSize(log);
             channel = t->openStream(args, log);
         } catch (const SliceCancelled&) {
             cleanupSession(*t, pattern, remoteJob, localJob);
@@ -1747,12 +1766,21 @@ struct Coordinator::DynamicPhase {
         // The reader can fail after the look above (a session silent after
         // `end`, or one whose output ends first), and the phase can stop.
         // After end of file or a failed write the process has 5 s to exit
-        // by itself, so that its status (ssh's 255: the connection was
-        // lost) is known; otherwise, or after that, it is stopped, not
-        // waited for, as it may never end by itself.
+        // by itself, so that its status (ssh's 255, with its message: the
+        // connection was lost) is known; otherwise, or after that, it is
+        // stopped, not waited for, as it may never end by itself.
         if (stop || (failed && kindOfFailure() != FailKind::Link)) channel->stop();
         else if (failed && !channel->exited(5.0)) channel->stop();
         const ProcessResult r = channel->wait();
+        // A lost connection: end of file or a failed write first, then ssh's
+        // exit 255 with its own message in what the log gained during this
+        // session (read now, before the cleanup's commands write there too).
+        // A remote selfplay that died of a signal also makes ssh exit with
+        // 255, but without such a message: selfplay's own failure.
+        const FailKind kind = kindOfFailure();
+        const bool lost = failed && (kind == FailKind::HookLost ||
+                                     (kind == FailKind::Link && r.exitCode == 255 &&
+                                      sshConnectionLostIn(logSince(log, logStart))));
         if (!failed && !stop && (!endSeen || r.exitCode != 0)) fail("selfplay " + brief(r));
         if (stop && !failed) {
             cleanupSession(*t, pattern, remoteJob, localJob);
@@ -1771,9 +1799,7 @@ struct Coordinator::DynamicPhase {
                 wake.notify_all();
             }
             cleanupSession(*t, pattern, remoteJob, localJob);
-            const FailKind kind = kindOfFailure();
-            if (kind == FailKind::HookLost || (kind == FailKind::Link && r.exitCode == 255))
-                throw ConnectionLost(e.spec.machine + ": " + failure);
+            if (lost) throw ConnectionLost(e.spec.machine + ": " + failure);
             throw SliceError(e.spec.machine + ": " + failure);
         }
         t->remove({remoteJob});
@@ -2206,6 +2232,19 @@ int arenaWaveNetworks(const Config& cfg) {
     const int calibration = 1 + static_cast<int>(cfg.referenceNetworks.size());
     const int round = 3 + cfg.arenaOpponents + (cfg.gating ? 1 : 0);
     return std::max(calibration, round);
+}
+
+bool sshConnectionLostIn(const std::string& text) {
+    static const char* const prefixes[] = {"Read from remote host ", "client_loop: ", "Timeout, server "};
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        for (const char* prefix : prefixes)
+            if (line.rfind(prefix, 0) == 0) return true;
+        if (line.rfind("Connection to ", 0) == 0 && line.find(" closed by remote host") != std::string::npos)
+            return true;
+    }
+    return false;
 }
 
 std::string runIdOf(const std::string& runDir) {
