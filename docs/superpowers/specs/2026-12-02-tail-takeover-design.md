@@ -125,11 +125,11 @@ Mark chose this over two other approaches (2026-12-02):
   (`--set`), and it applies to both dynamic phase kinds.
 - `arena_tail_engines = <engine list>`. Default empty. These engines join
   an arena wave only for takeover. The list has the same syntax as
-  `arena_engines`. A share is accepted and ignored: an engine's capacity
+  `arena_engines`. Each item needs a share, as in `arena_engines` (e.g. `:1`), and the share is ignored: an engine's capacity
   is its usual `dynamicWorkers` concurrency. An engine already listed in
   `arena_engines` is refused (checkConsistency).
 - For the live run: `tail_takeover = true`, and `arena_tail_engines =
-  pc/cuda16, local/coreml_gpu`.
+  pc/cuda16:1, local/coreml_gpu:1`.
 
 ### Progress
 
@@ -343,7 +343,7 @@ are uploaded at that point.
 3. Write `r46-job.sh`, following r45-job.sh: stop the old job script, take
    the leases, wait for the next commit with `stop_after_generation.sh`,
    swap the hosts file (keeping `hosts.r45`), and resume with
-   `--set tail_takeover=true --set arena_tail_engines=pc/cuda16,local/coreml_gpu`.
+   `--set tail_takeover=true --set arena_tail_engines=pc/cuda16:1,local/coreml_gpu:1`.
 4. Judge the change on the next 2–3 generations, against generation 13's
    baseline (the PC idle for about 1 h 50 min, the generation done at
    11:22). Use the tail notes and the takeover notes.
