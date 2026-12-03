@@ -263,9 +263,8 @@ struct InProcessStream {
     std::atomic<int> status{-100};
     std::ostringstream err;
     StreamFrames frames;
-    // frame() passes progress frames over (counting them) unless this is false.
+    // frame() passes progress frames over unless this is false.
     bool skipProgress = true;
-    int progressSkipped = 0;
     InProcessStream(const std::string& jobPath, int workers) {
         assert(pipe(toChild) == 0 && pipe(fromChild) == 0);
         thread = std::thread([this, jobPath, workers] {
@@ -283,10 +282,7 @@ struct InProcessStream {
     bool frame(char& kind, std::string& payload) {
         for (;;) {
             if (frames.next(kind, payload)) {
-                if (kind == 'P' && skipProgress) {
-                    ++progressSkipped;
-                    continue;
-                }
+                if (kind == 'P' && skipProgress) continue;
                 return true;
             }
             char buf[4096];
@@ -881,7 +877,11 @@ static void test_arena_progress_frames() {
 }
 
 // `drop` of a running game: it is abandoned (no game frame), the process
-// answers AZSD, and the end frame leaves the game out.
+// answers AZSD, and the end frame leaves the game out. The drop is sent at
+// game 0's first progress report; on the slow network the game is nearly
+// always still running when it lands, but if it ended first, its game
+// frame comes back late before the AZSD, which is also correct: the
+// checker classifies the frames, so either way passes.
 static void test_drop_running_game() {
     StreamWork work("drop_running", 100, slowStreamNet());
     work.noResignation();
@@ -895,7 +895,7 @@ static void test_drop_running_game() {
     assert(s.frame(kind, payload) && kind == 'H');
     check.hello(payload);
     assert(s.send("play 0\nplay 1\n"));
-    bool dropSent = false, acknowledged = false, oneBack = false;
+    bool dropSent = false, acknowledged = false, oneBack = false, lateGame = false;
     while (!acknowledged || !oneBack) {
         assert(s.frame(kind, payload));
         if (kind == 'P') {
@@ -914,8 +914,13 @@ static void test_drop_running_game() {
         } else {
             assert(kind == 'G');
             const StreamGame g = check.game(payload);
-            assert(g.index == 1 && !g.late && sameRecord(g.record, one));   // never game 0
-            oneBack = true;
+            if (g.index == 0) {   // ended before the drop landed: the dropped copy's
+                assert(dropSent && g.late && !acknowledged);
+                lateGame = true;
+            } else {
+                assert(g.index == 1 && !g.late && sameRecord(g.record, one));
+                oneBack = true;
+            }
         }
     }
     assert(s.send("end\n"));
@@ -924,6 +929,8 @@ static void test_drop_running_game() {
     assert(stats.positions == one.positions());
     assert(!s.frame(kind, payload));
     assert(s.join() == 0);
+    std::printf("test_drop_running_game: %s\n",
+                lateGame ? "game 0 ended before the drop (late frame, then AZSD)" : "game 0 abandoned while running");
 }
 
 // `drop` of a game whose frame was already written still answers AZSD; the
@@ -985,12 +992,14 @@ static void test_arena_drop_finished_game() {
 }
 
 // `drop` of a game not yet started removes it at once; `play` of it again
-// after its AZSD plays it as a fresh game.
+// after its AZSD plays it as a fresh game. One worker and one write: the
+// worker starts game 0 and game 1 waits in the queue (first in, first out)
+// when `drop 1` is read. Frames for 1 before its AZSD would be the dropped
+// copy's, flagged late, should the worker ever reach it first.
 static void test_drop_then_play_again() {
-    StreamWork work("drop_replay", 100, slowStreamNet());
-    work.noResignation();
-    const GameRecord one = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 1, 1,
-                                             EngineRun{"naive", 1})[0];
+    StreamWork work("drop_replay");
+    const std::vector<GameRecord> whole =
+        playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 0, 2, EngineRun{"naive", 1});
     InProcessStream s(work.jobPath, 1);
     s.skipProgress = false;
     StreamChecker check(work.jobBytes, buildId());
@@ -998,41 +1007,44 @@ static void test_drop_then_play_again() {
     std::string payload;
     assert(s.frame(kind, payload) && kind == 'H');
     check.hello(payload);
-    assert(s.send("play 0\n"));
-    // The one worker is busy with game 0: game 1 waits, and is dropped there.
-    assert(s.frame(kind, payload) && kind == 'P' && check.progress(payload).index == 0);
-    assert(s.send("play 1\ndrop 1\n"));
+    assert(s.send("play 0\nplay 1\ndrop 1\n"));
     check.dropped(1);
-    for (;;) {
+    bool zeroBack = false, acknowledged = false;
+    while (!acknowledged) {
         assert(s.frame(kind, payload));
-        if (kind == 'D') break;
-        assert(kind == 'P' && check.progress(payload).index == 0);
+        if (kind == 'D') {
+            assert(check.droppedAck(payload) == 1);
+            acknowledged = true;
+        } else if (kind == 'P') {
+            const StreamProgress p = check.progress(payload);
+            assert(p.index == 0 ? !p.late : (p.index == 1 && p.late));
+        } else {
+            assert(kind == 'G');
+            const StreamGame g = check.game(payload);
+            if (g.index == 1) {
+                assert(g.late);
+            } else {
+                assert(g.index == 0 && !g.late && sameRecord(g.record, whole[0]));
+                zeroBack = true;
+            }
+        }
     }
-    assert(check.droppedAck(payload) == 1);
-    // Game 0 is dropped too, while it runs: its late progress is flagged.
-    assert(s.send("drop 0\n"));
-    check.dropped(0);
-    for (;;) {
-        assert(s.frame(kind, payload));
-        if (kind == 'D') break;
-        assert(kind == 'P');
-        const StreamProgress p = check.progress(payload);
-        assert(p.index == 0 && p.late);
-    }
-    assert(check.droppedAck(payload) == 0);
     assert(s.send("play 1\n"));
-    for (;;) {
+    bool oneBack = false;
+    while (!zeroBack || !oneBack) {
         assert(s.frame(kind, payload));
-        if (kind == 'G') break;
-        assert(kind == 'P');
-        const StreamProgress p = check.progress(payload);
-        assert(p.index == 1 && !p.late);
+        if (kind == 'P') {
+            assert(!check.progress(payload).late);
+            continue;
+        }
+        assert(kind == 'G');
+        const StreamGame g = check.game(payload);
+        assert(!g.late && sameRecord(g.record, whole[static_cast<size_t>(g.index)]));
+        (g.index == 0 ? zeroBack : oneBack) = true;
     }
-    const StreamGame g = check.game(payload);
-    assert(g.index == 1 && !g.late && sameRecord(g.record, one));
     assert(s.send("end\n"));
     assert(s.frame(kind, payload) && kind == 'E');
-    assert(check.end(payload).positions == one.positions());
+    assert(check.end(payload).positions == whole[0].positions() + whole[1].positions());
     assert(s.join() == 0);
 }
 
