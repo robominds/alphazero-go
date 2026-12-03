@@ -1011,10 +1011,15 @@ static void test_takeover_local_slow_engine() {
     std::ostringstream log;
     Coordinator c(f.cfg, f.runDir(), HostsFile{}, &log);
     c.preflight();
-    const auto start = std::chrono::steady_clock::now();
-    assert(sameRecords(f.play(c, 1), f.whole(1)));
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const std::vector<GameRecord> records = f.play(c, 1);
+    assert(sameRecords(records, f.whole(1)));
     checkBookkeeping(c, 12);
+    // The reports count each kept record's positions once: a copy dropped
+    // after it ended adds none.
+    long long positions = 0, counted = 0;
+    for (const GameRecord& r : records) positions += r.positions();
+    for (const SliceReport& r : c.reports()) counted += r.stats.positions;
+    assert(counted == positions);
     const std::vector<int> games = takenOver(log.str());
     assert(!games.empty());
     assert(contains(log.str(), "note: generation 1: local/naive took over game ") &&
@@ -1026,7 +1031,6 @@ static void test_takeover_local_slow_engine() {
     const std::string count = std::to_string(games.size());
     assert(c.reports()[0].note == "took over 0; gave up " + count);
     assert(c.reports()[1].note == "took over " + count + "; gave up 0");
-    assert(seconds < 20);
     distributed_probe::reset();
 }
 

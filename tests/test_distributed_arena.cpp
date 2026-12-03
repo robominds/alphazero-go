@@ -1072,6 +1072,24 @@ static std::vector<int> takenOver(const std::string& log) {
     return out;
 }
 
+// The last wave's reports, from `from` on, count each kept game's plies
+// once: a copy dropped after it ended, or a probe's shadow discarded, adds
+// none, on a local engine as on a remote one.
+static void checkKeptPositions(const Coordinator& c, size_t from) {
+    long long plies = 0, counted = 0;
+    for (const ArenaGameResult& g : c.arenaGames()) plies += static_cast<long long>(g.moves.size());
+    for (size_t k = from; k < c.arenaReports().size(); ++k) counted += c.arenaReports()[k].stats.positions;
+    assert(counted == plies);
+}
+
+// The local machine and the fake remote, each with a slot for every game.
+static HostsFile localAndFakeHosts(const Dir& dir) {
+    restoreFake(dir);
+    return parseHostsText("local cpu_workers=8\nfake exe=" + fakeExe(dir) + " workdir=" + dir.file("remote") +
+                              " cpu_workers=8\n",
+                          "h");
+}
+
 // B joins only once the wave has no unstarted game (A, with a slot for
 // every game, starts them all at once), and then only takes over: every
 // game it plays is one it took over, so its first handout came after the
@@ -1103,6 +1121,7 @@ static void test_arena_tail_engine_joins_at_tail() {
     assert(reports[0].note == "took over 0; gave up " + count);
     assert(reports[1].engine == "local/naive" && reports[1].note == "tail engine; took over " + count + "; gave up 0");
     assert(reports[1].slice.count == static_cast<int>(games.size()));
+    checkKeptPositions(coordinator, 0);
     distributed_probe::reset();
 }
 
@@ -1142,12 +1161,13 @@ static void test_arena_tail_waits_for_selfplay() {
 
 // A's session fails once it has returned a game, after B joined (A, with a
 // slot for every game, starts them all at once, so B joins at the start):
-// its games in flight go back to the queue, and B, idle, plays them as any
-// engine would. B joined with no unstarted game left, so every game it
+// its games in flight go back to the queue, and B, idle, may play them as
+// any engine would. B joined with no unstarted game left, so every game it
 // played and did not take over is a requeued one. The results are complete
 // and one engine's. (B may have every game back before A's failure is
 // counted, which then counts as only the stream's ending: the failure shows
-// in A's log, which the wave keeps.)
+// in A's log, which the wave keeps. Then B played no requeued game, and A's
+// retry may play them too, so B's count is only at least its takeovers.)
 static void test_arena_tail_takes_requeued_games() {
     const Network a(tinyNet(), 61), b(tinyNet(), 62);
     ArenaConfig cfg = tinyArena();
@@ -1157,13 +1177,8 @@ static void test_arena_tail_takes_requeued_games() {
     distributed_probe::useInProcessTransport(true);
     distributed_probe::slowEngine("fake/naive", 5 * kSlow);   // A
     Dir dir("tail_requeued");
-    restoreFake(dir);
     std::ostringstream log;
-    Coordinator coordinator(tailConfig("fake/naive:1"), dir.file("run"),
-                            parseHostsText("local cpu_workers=8\nfake exe=" + fakeExe(dir) + " workdir=" +
-                                               dir.file("remote") + " cpu_workers=8\n",
-                                           "h"),
-                            &log);
+    Coordinator coordinator(tailConfig("fake/naive:1"), dir.file("run"), localAndFakeHosts(dir), &log);
     coordinator.preflight();
     coordinator.beginArena(7);
     distributed_probe::failSession("fake/naive", 1, 1);
@@ -1177,7 +1192,88 @@ static void test_arena_tail_takes_requeued_games() {
     assert(reports.size() == 2 && reports[0].engine == "fake/naive");
     const SliceReport& tail = reports[1];
     assert(tail.engine == "local/naive" && tail.note.rfind("tail engine", 0) == 0);
-    assert(tail.slice.count > static_cast<int>(takenOver(text).size()));
+    assert(tail.slice.count >= static_cast<int>(takenOver(text).size()));
+    checkKeptPositions(coordinator, 0);
+    distributed_probe::reset();
+}
+
+// The production shape: a remote tail engine B (the fake, in process)
+// beside a slowed local arena engine A, with selfplay_fallback = stop,
+// which a tail engine ignores.
+static Config remoteTailConfig() {
+    Config c = dynamicConfig("local/naive:1");
+    c.selfplayFallback = "stop";
+    applyOverride(c, "tail_takeover=true");
+    applyOverride(c, "arena_tail_engines=fake/naive:1");
+    return c;
+}
+
+// B joins at the tail and opens a session, which takes games over (probe,
+// commit, takeover) and ends cleanly; the results are one engine's. A
+// second wave opens B's session again and ends the same way.
+static void test_arena_remote_tail_engine_joins() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("local/naive", 5 * kSlow);   // A
+    Dir dir("tail_remote_joins");
+    std::ostringstream log;
+    Coordinator coordinator(remoteTailConfig(), dir.file("run"), localAndFakeHosts(dir), &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    checkKeptPositions(coordinator, 0);
+    std::string text = log.str();
+    assert(contains(text, "note: generation 7 arena wave 1: fake/naive joins the wave's tail\n"));
+    assert(contains(text, "note: generation 7 arena wave 1: probe of game "));   // its pace is not known yet
+    const std::vector<SliceReport>& reports = coordinator.arenaReports();
+    assert(reports.size() == 2 && reports[0].engine == "local/naive");
+    assert(reports[1].engine == "fake/naive" && reports[1].note.rfind("tail engine", 0) == 0);
+    assert(reports[1].slice.count == static_cast<int>(takenOver(text).size()));
+    const size_t first = reports.size();
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, first, 2, 8);
+    checkKeptPositions(coordinator, first);
+    text = log.str();
+    assert(contains(text, "note: generation 7 arena wave 2: fake/naive joins the wave's tail\n"));
+    assert(!contains(text, "stream failed") && !contains(text, "retired") && !contains(text, "drop unacknowledged"));
+    distributed_probe::reset();
+}
+
+// B's sessions both fail (each at its hello, long before the slowed wave
+// ends): it retires for the wave, though selfplay_fallback = stop, and is
+// not readmitted; A plays every game, and the results are complete and
+// one engine's.
+static void test_arena_remote_tail_engine_fails_and_retires() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("local/naive", 5 * kSlow);   // A
+    distributed_probe::failSession("fake/naive", 2, 0);
+    Dir dir("tail_remote_fails");
+    std::ostringstream log;
+    Coordinator coordinator(remoteTailConfig(), dir.file("run"), localAndFakeHosts(dir), &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    checkKeptPositions(coordinator, 0);
+    const std::string text = log.str();
+    assert(contains(text, "note: generation 7 arena wave 1: fake/naive joins the wave's tail\n"));
+    assert(contains(text, "fake/naive retired for this wave (") && !contains(text, "readmitted"));
+    assert(contains(readText(dir.file("run/arena-work/gen_0007_w1/fake_naive.log")),
+                    "azgo: stream, attempt 2 failed: fake: the connection dropped (test)"));
+    const std::vector<SliceReport>& reports = coordinator.arenaReports();
+    assert(reports.size() == 2 && reports[0].engine == "local/naive" && reports[0].slice.count == 8);
+    assert(reports[1].engine == "fake/naive" && reports[1].slice.count == 0);
+    assert(reports[1].note.rfind("tail engine", 0) == 0 && contains(reports[1].note, "retired"));
     distributed_probe::reset();
 }
 
@@ -1235,6 +1331,8 @@ int main() {
     test_arena_tail_engine_joins_at_tail();
     test_arena_tail_waits_for_selfplay();
     test_arena_tail_takes_requeued_games();
+    test_arena_remote_tail_engine_joins();
+    test_arena_remote_tail_engine_fails_and_retires();
     test_preflight_checks_tail_engines();
     std::printf("test_distributed_arena: OK\n");
     return 0;
