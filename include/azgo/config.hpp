@@ -158,7 +158,8 @@ struct Config {
     bool tailTakeover = false;
     // Engines that join an arena wave only to take over its tail; same syntax
     // as arena_engines, shares ignored. Needs arena_allocation = dynamic and
-    // none may also be in arena_engines (checkConsistency). Tunable on resume.
+    // a non-empty arena_engines; none may be listed twice or also be in
+    // arena_engines (checkConsistency). Tunable on resume.
     std::vector<EngineSpec> arenaTailEngines;
     // output
     int sgfPerGeneration = 2;

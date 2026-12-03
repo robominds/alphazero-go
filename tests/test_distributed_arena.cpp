@@ -1277,6 +1277,40 @@ static void test_arena_remote_tail_engine_fails_and_retires() {
     distributed_probe::reset();
 }
 
+// B's first session fails once it has returned a game (B finishes its
+// first takeover long before slowed A finishes its others), and the
+// failure, with selfplay_fallback = stop, is only retried: the wave
+// completes with each game kept once, B's kept game counted, and the
+// results one engine's. (B takes over one game at a time, and the hook
+// fails it just as that game is back, so it holds none then.) Whether B's
+// retry takes any more over is timing, so it is not checked.
+static void test_arena_remote_tail_engine_fails_after_a_game() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("local/naive", 5 * kSlow);   // A
+    distributed_probe::failSession("fake/naive", 1, 1);
+    Dir dir("tail_remote_fails_after_one");
+    std::ostringstream log;
+    Coordinator coordinator(remoteTailConfig(), dir.file("run"), localAndFakeHosts(dir), &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    checkKeptPositions(coordinator, 0);
+    assert(contains(log.str(), "note: generation 7 arena wave 1: fake/naive joins the wave's tail\n"));
+    assert(contains(readText(dir.file("run/arena-work/gen_0007_w1/fake_naive.log")),
+                    "azgo: stream, attempt 1 failed: fake: the connection dropped (test)"));
+    const std::vector<SliceReport>& reports = coordinator.arenaReports();
+    assert(reports.size() == 2 && reports[1].engine == "fake/naive" && reports[1].slice.count >= 1);
+    assert(reports[1].note.rfind("tail engine", 0) == 0 && contains(reports[1].note, "1 failed stream"));
+    assert(!contains(log.str(), "retired"));
+    distributed_probe::reset();
+}
+
 // Preflight checks arena_tail_engines as it does arena_engines: an alias
 // the hosts file lacks is refused at the start, not at the first wave. A
 // machine only of arena_tail_engines that does not answer only warns, even
@@ -1333,6 +1367,7 @@ int main() {
     test_arena_tail_takes_requeued_games();
     test_arena_remote_tail_engine_joins();
     test_arena_remote_tail_engine_fails_and_retires();
+    test_arena_remote_tail_engine_fails_after_a_game();
     test_preflight_checks_tail_engines();
     std::printf("test_distributed_arena: OK\n");
     return 0;

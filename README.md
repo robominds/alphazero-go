@@ -785,14 +785,16 @@ to the last game back, and the games taken over in it. Each engine's note
 in `selfplay-engines.csv` and `arena-engines.csv` adds `took over N; gave
 up M`. `selfplay-games.csv` and `arena-games.csv` already name the engine
 that finished each game, which for a taken-over game is the taker. In
-those two engine manifests, `positions` counts only the games an engine
-kept. `evaluations` differs by where the engine runs: a local engine's
+`selfplay-engines.csv` and `arena-engines.csv`, `positions` counts only
+the games an engine kept. `evaluations` differs by where the engine runs: a local engine's
 include those its dropped copies made (they come from its evaluators), a
 remote engine's do not (each game's evaluations arrive with its record,
 and a dropped copy's are discarded with it).
 
 `arena_tail_engines` (needs `arena_allocation = dynamic`) names engines
-that are not arena engines (an item also in `arena_engines` is refused).
+that are not arena engines (an item also in `arena_engines`, or listed
+twice, is refused, and so is the key with an empty `arena_engines`, which
+never starts a streamed wave).
 Its items carry shares, as `arena_engines`' do, but the share is ignored.
 A tail engine joins an arena wave only at its tail. It joins once the wave
 has no unstarted game left, and only if the self-play phase running beside
