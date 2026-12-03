@@ -52,15 +52,21 @@
 // abandons (the game stays with its holder, still eligible). A game is
 // taken over at most once; an abandoned probe does not count. A taker
 // waits until each takeover or shadow of its own has reported
-// kMinReports times, so takeovers go one at a time. A taker defers
-// (kWait) to another engine with a free slot whose pace, passed to
-// takeOver or resolveProbe within kPaceFreshSeconds, could take the game
-// too and is clearly faster (pace x kTakeoverMargin below the taker's);
-// a taker of unknown pace defers to any such engine that could take it,
-// so a slower engine does not strand a game a faster idle one would
-// play. A copy the caller
-// drops (dropCopy) stays unacknowledged until its engine confirms it, and
-// that engine is not handed the game again before then.
+// kMinReports times, so takeovers go one at a time.
+//
+// A pace an engine passed to takeOver or resolveProbe stays known for
+// kPaceFreshSeconds: an unknown pace passed meanwhile stands for it, so an
+// engine whose probe was just abandoned does not probe again at once. A
+// taker defers (kWait) to another engine with a free slot and a known pace
+// that could take the game too and is clearly faster (pace x
+// kTakeoverMargin below the taker's); a taker of unknown pace defers to
+// any such engine that could take it. So a slower engine does not strand
+// a game a faster idle one would play. A probe is resolved against the
+// holder it began with; if the game changed hands meanwhile, it abandons.
+//
+// A copy the caller drops (dropCopy) stays unacknowledged until its
+// engine confirms it, and that engine is not handed the game again before
+// then.
 //
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #pragma once
@@ -128,14 +134,17 @@ public:
     // `engine` holds the game or shadows it; anything else is ignored (a late report).
     void progress(int engine, int index, long long evaluations, double seconds);
     // A game for `engine` to take over at `now`, given its pace (seconds per
-    // evaluation of one game; negative if unknown, which makes it a probe).
+    // evaluation of one game; negative if unknown: then the engine's last
+    // known pace if fresh, else a probe).
     // On a takeover, ownership moves at once; the caller drops the holder's
     // copy. index == kWait: nothing to take over.
     Takeover takeOver(int engine, double secondsPerEvaluation, double now);
     // The shadow (probe) of `index` on `engine` has reported kMinReports times:
     // commit (ownership moves; Takeover::from = holder) or abandon (Takeover::index = kWait).
-    // Either way the shadow is gone. It abandons when the pace is unknown or
-    // the game has no holder any more (finished, or requeued).
+    // Either way the shadow is gone. It abandons when the pace is unknown,
+    // the game's holder is not the one the probe began with (finished,
+    // requeued, or another engine's now), or the holder's copy has fewer
+    // than kMinReports reports.
     // std::logic_error if `engine` does not shadow `index`.
     Takeover resolveProbe(int engine, int index, double secondsPerEvaluation, double now);
     void dropShadow(int engine, int index);           // the shadow ends without a decision (none: no-op)
@@ -174,6 +183,7 @@ private:
         double seconds = 0;
         int reports = 0;
         bool takeover = false;         // a takeover's copy or a shadow: one at a time
+        int holder = -1;               // a shadow: the game's holder when the probe began
     };
     struct Engine {
         int concurrency = 1;

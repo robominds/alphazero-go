@@ -237,8 +237,12 @@ bool GameQueue::defers(int engine, double secondsPerEvaluation, int index, int h
 GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation, double now) {
     const Takeover none;
     Engine& e = at(engine);
-    e.pace = secondsPerEvaluation;
-    e.paceAt = now;
+    if (secondsPerEvaluation >= 0) {
+        e.pace = secondsPerEvaluation;
+        e.paceAt = now;
+    } else if (e.pace >= 0 && now - e.paceAt <= kPaceFreshSeconds) {
+        secondsPerEvaluation = e.pace;   // its last known pace, still fresh: no probe
+    }
     if (!takeover_ || forcedMode_ || done() || e.retired || queued() > 0) return none;
     if (occupied(e) >= e.concurrency || lengths_.empty()) return none;
     // One at a time: each takeover or shadow here has reported enough.
@@ -272,6 +276,7 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
         Copy& shadow = e.shadows[best];
         shadow.start = now;
         shadow.takeover = true;
+        shadow.holder = from;
         shadow_[static_cast<size_t>(best)] = engine;
         return {best, from, true};
     }
@@ -291,26 +296,29 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
 
 GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double secondsPerEvaluation, double now) {
     Engine& e = at(engine);
-    e.pace = secondsPerEvaluation;
-    e.paceAt = now;
+    if (secondsPerEvaluation >= 0) {
+        e.pace = secondsPerEvaluation;
+        e.paceAt = now;
+    }
     auto it = e.shadows.find(index);
     if (it == e.shadows.end())
         throw std::logic_error("GameQueue: engine " + std::to_string(engine) + " resolved a probe of game " +
                                std::to_string(index) + ", which it does not shadow");
-    const Copy shadow = it->second;
+    Copy shadow = it->second;
     e.shadows.erase(it);
     shadow_[static_cast<size_t>(index)] = -1;
     const Takeover none;
     const int from = owner_[static_cast<size_t>(index)];
-    if (secondsPerEvaluation < 0 || from < 0 || from == engine || lengths_.empty()) return none;
+    if (secondsPerEvaluation < 0 || from < 0 || from != shadow.holder || lengths_.empty()) return none;
     Engine& holder = at(from);
     auto held = holder.inFlight.find(index);
-    if (held == holder.inFlight.end()) return none;
+    if (held == holder.inFlight.end() || held->second.reports < kMinReports) return none;
     const double left = timeLeft(held->second);
     if (left < 0 || !(freshTime(secondsPerEvaluation) * kTakeoverMargin < left)) return none;
     // Commit: the shadow becomes the game's copy.
     holder.inFlight.erase(held);
     ++holder.gaveUp;
+    shadow.holder = -1;
     e.inFlight[index] = shadow;
     ++e.tookOver;
     owner_[static_cast<size_t>(index)] = engine;

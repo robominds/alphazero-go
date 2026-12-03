@@ -611,6 +611,11 @@ static void test_defers_to_faster_idle_engine() {
         assert(t.index == 6 && t.from == 0 && !t.probe);
     }
     {
+        // A pace passed exactly kPaceFreshSeconds ago is still known.
+        GameQueue q = scene(1);
+        assert(q.takeOver(1, 6, 2000 + GameQueue::kPaceFreshSeconds).index == GameQueue::kWait);
+    }
+    {
         // A pace passed more than kPaceFreshSeconds ago is not known.
         GameQueue q = scene(1);
         assert(q.takeOver(1, 6, 2000 + GameQueue::kPaceFreshSeconds + 1).index == 6);
@@ -645,6 +650,66 @@ static void test_defers_to_faster_idle_engine() {
         assert(q.takeOver(1, 6, 2960).index == GameQueue::kWait);
         assert(q.takeOver(2, 1, 2970).index == 7);
     }
+}
+
+// A probe is resolved against the holder it began with: if the holder
+// failed and the game went to another engine, or back to the same engine
+// as a new copy that has not reported enough, it abandons.
+static void test_probe_abandons_when_holder_changed() {
+    {
+        GameQueue q = tailScene(7, {1, 1, 1});
+        report(q, 0, 6, 200, 2000);
+        assert(q.takeOver(1, -1, 2050).probe);
+        q.requeue(0, 6);
+        q.retire(0);
+        assert(q.take(2, 2100) == 6);
+        report(q, 2, 6, 200, 2000);   // the new holder's copy, reported enough
+        report(q, 1, 6, 100, 10);
+        assert(q.resolveProbe(1, 6, 0.001, 2700).index == GameQueue::kWait);
+        assert(q.shadowOf(6) == -1 && q.held(2) == std::vector<int>({6}) && q.inFlight(1) == 0);
+        assert(q.takenOverBy(1) == 0 && q.givenUpBy(2) == 0);
+    }
+    {
+        // The same holder, but a new copy with fewer than kMinReports reports.
+        GameQueue q = tailScene(7, {1, 1});
+        report(q, 0, 6, 200, 2000);
+        assert(q.takeOver(1, -1, 2050).probe);
+        q.requeue(0, 6);
+        assert(q.take(0, 2100) == 6);
+        q.progress(0, 6, 200, 2000);
+        report(q, 1, 6, 100, 10);
+        assert(q.resolveProbe(1, 6, 0.001, 2700).index == GameQueue::kWait);
+        assert(q.shadowOf(6) == -1 && q.held(0) == std::vector<int>({6}));
+    }
+}
+
+// A slow engine whose probe was just abandoned does not probe again while
+// the pace it measured is fresh: an unknown pace passed to takeOver stands
+// for the engine's last known one.
+static void test_no_reprobe_after_abandon() {
+    GameQueue q = tailScene(7, {1, 1});
+    report(q, 0, 6, 200, 2000);   // R = 8000
+    assert(q.takeOver(1, -1, 2050).probe);
+    report(q, 1, 6, 100, 900);
+    assert(q.resolveProbe(1, 6, 9, 2950).index == GameQueue::kWait);   // 9000 x 1.25 >= 8000
+    q.dropCopy(1, 6);
+    q.acknowledged(1, 6);
+    // Within kPaceFreshSeconds: judged at pace 9, so neither probe nor takeover.
+    assert(q.takeOver(1, -1, 2960).index == GameQueue::kWait);
+    assert(q.takeOver(1, -1, 2950 + GameQueue::kPaceFreshSeconds).index == GameQueue::kWait);
+    assert(q.shadowOf(6) == -1 && q.inFlight(1) == 0);
+    // Once that pace is stale, it may probe again.
+    const GameQueue::Takeover t = q.takeOver(1, -1, 2950 + GameQueue::kPaceFreshSeconds + 1);
+    assert(t.index == 6 && t.probe);
+    // A fresh known pace fast enough to pass the rule: an unknown pace passed
+    // later stands for it and takes over outright.
+    GameQueue u = tailScene(8, {2, 2});
+    report(u, 0, 6, 200, 2000);
+    report(u, 0, 7, 200, 2000);
+    assert(u.takeOver(1, 6, 2050).index == 6);
+    report(u, 1, 6, 100, 600);
+    const GameQueue::Takeover v = u.takeOver(1, -1, 2100);   // stands for pace 6: a takeover, not a probe
+    assert(v.index == 7 && !v.probe);
 }
 
 // The faster engine has no free slot (or is retired): no deferral.
@@ -1098,6 +1163,8 @@ int main() {
     test_unacked_copy_blocks_take();
     test_requeue_after_taker_fails();
     test_takeover_counts_and_emptied_at();
+    test_probe_abandons_when_holder_changed();
+    test_no_reprobe_after_abandon();
     test_defers_to_faster_idle_engine();
     test_no_deferral_when_faster_engine_busy();
     test_simulation();
