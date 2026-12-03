@@ -87,7 +87,33 @@ static void test_replace_on_restart() {
     assert(b.pace("e") == -1);
 }
 
+// claim: the choice sees the engine's pace, its game starts as a pending
+// takeover copy, and while it is pending no phase's claim chooses at all;
+// a choice of none starts nothing.
+static void test_claim() {
+    PaceBoard b;
+    b.started("pc", 1, 0, false);
+    rate(b, "pc", 1, 0, 2.0);
+    double seen = 0;
+    int calls = 0;
+    assert(b.claim("pc", 1, [&](double pace) { ++calls; seen = pace; return 7; }) == 7);
+    assert(calls == 1 && near(seen, 2.0) && b.pending("pc"));
+    // The other phase (and this one) may not start another meanwhile.
+    assert(b.claim("pc", 2, [&](double) { ++calls; return 3; }) == -1);
+    assert(b.claim("pc", 1, [&](double) { ++calls; return 4; }) == -1);
+    assert(calls == 1);
+    // Once the takeover copy has reported twice, the next claim chooses.
+    rate(b, "pc", 1, 7, 0.5);
+    assert(!b.pending("pc"));
+    assert(b.claim("pc", 2, [&](double) { ++calls; return -1; }) == -1);   // nothing to take
+    assert(calls == 2 && !b.pending("pc"));
+    assert(b.claim("pc", 2, [&](double) { ++calls; return 3; }) == 3 && b.pending("pc"));
+    b.ended("pc", 2, 3);
+    assert(!b.pending("pc"));
+}
+
 int main() {
+    test_claim();
     test_pace_median();
     test_pace_unknown_after_start();
     test_pending();

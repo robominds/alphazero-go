@@ -9,6 +9,10 @@ namespace azgo {
 
 void PaceBoard::started(const std::string& engine, int phase, int index, bool takeover) {
     std::lock_guard<std::mutex> lock(mutex_);
+    startedLocked(engine, phase, index, takeover);
+}
+
+void PaceBoard::startedLocked(const std::string& engine, int phase, int index, bool takeover) {
     Engine& e = engines_[engine];
     ++e.epoch;
     Copy c;
@@ -38,6 +42,10 @@ void PaceBoard::ended(const std::string& engine, int phase, int index) {
 
 double PaceBoard::pace(const std::string& engine) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return paceLocked(engine);
+}
+
+double PaceBoard::paceLocked(const std::string& engine) const {
     auto eit = engines_.find(engine);
     if (eit == engines_.end()) return -1;
     std::vector<double> rates;
@@ -55,11 +63,24 @@ double PaceBoard::pace(const std::string& engine) const {
 
 bool PaceBoard::pending(const std::string& engine) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return pendingLocked(engine);
+}
+
+bool PaceBoard::pendingLocked(const std::string& engine) const {
     auto eit = engines_.find(engine);
     if (eit == engines_.end()) return false;
     for (const auto& kv : eit->second.copies)
         if (kv.second.takeover && kv.second.reports < 2) return true;
     return false;
+}
+
+int PaceBoard::claim(const std::string& engine, int phase, const std::function<int(double)>& take) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pendingLocked(engine)) return -1;
+    const int index = take(paceLocked(engine));
+    if (index < 0) return -1;
+    startedLocked(engine, phase, index, true);
+    return index;
 }
 
 }  // namespace azgo

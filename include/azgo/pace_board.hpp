@@ -18,6 +18,7 @@
 //
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #pragma once
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -41,6 +42,13 @@ public:
     double pace(const std::string& engine) const;
     // A takeover or probe copy on the engine has fewer than two reports since it started.
     bool pending(const std::string& engine) const;
+    // pending(), the choice and started() as one step, so that two phases
+    // never start a takeover on one engine at once: unless the engine has a
+    // pending copy, take(pace(engine)) picks a game (an index, or a negative
+    // number for none), which then starts as a takeover copy of `phase`.
+    // Returns that index, or -1 (pending, or nothing taken). take runs under
+    // the board's mutex, so it must not call the board.
+    int claim(const std::string& engine, int phase, const std::function<int(double)>& take);
 
 private:
     struct Copy {
@@ -54,6 +62,10 @@ private:
         int epoch = 0;
         std::map<std::pair<int, int>, Copy> copies;  // (phase, index)
     };
+    // The public calls' bodies, the mutex held.
+    void startedLocked(const std::string& engine, int phase, int index, bool takeover);
+    double paceLocked(const std::string& engine) const;
+    bool pendingLocked(const std::string& engine) const;
     mutable std::mutex mutex_;
     std::map<std::string, Engine> engines_;
 };
