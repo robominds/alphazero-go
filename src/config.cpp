@@ -370,6 +370,18 @@ const KeyEntry kKeys[] = {
     {"readmit_seconds", false,
      [](Config& c, const std::string& v) { return parseFloat(v, 0, 86400, c.readmitSeconds); },
      printDouble<&Config::readmitSeconds>},
+    {"tail_takeover", false, [](Config& c, const std::string& v) { return parseBool(v, c.tailTakeover); },
+     [](const Config& c) { return std::string(c.tailTakeover ? "true" : "false"); }},
+    {"arena_tail_engines", false,
+     [](Config& c, const std::string& v) -> std::string {
+         try {
+             c.arenaTailEngines = parseEngineList(v);
+         } catch (const std::invalid_argument& e) {
+             return e.what();
+         }
+         return "";
+     },
+     [](const Config& c) { return printEngineList(c.arenaTailEngines); }},
     // output
     {"sgf_per_generation", false, intKey<&Config::sgfPerGeneration, 0, 1000>,
      printInt<&Config::sgfPerGeneration>},
@@ -530,6 +542,16 @@ void checkConsistency(const Config& cfg) {
                               " is a fixed count, but arena waves differ in size (one opponent's games, "
                               "several opponents', a promotion's or the calibrations'), so arena_engines "
                               "takes weights (:W) only");
+    // arena_tail_engines: they only exist in dynamic waves, and an engine
+    // already in arena_engines is not a separate tail engine.
+    if (!cfg.arenaTailEngines.empty() && cfg.arenaAllocation != "dynamic")
+        throw ConfigError("arena_tail_engines needs arena_allocation = dynamic: tail engines join only a "
+                          "streamed wave, as a static wave has no tail to take over");
+    for (const EngineSpec& t : cfg.arenaTailEngines)
+        for (const EngineSpec& e : cfg.arenaEngines)
+            if (t.name() == e.name())
+                throw ConfigError("arena_tail_engines: " + t.name() + " is also in arena_engines; a tail "
+                                  "engine must be one the wave does not already use");
 }
 
 } // namespace azgo

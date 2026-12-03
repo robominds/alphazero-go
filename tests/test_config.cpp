@@ -670,9 +670,9 @@ static void test_config_selfplay_keys() {
     Config d;
     assert(d.selfplayEngines.empty() && d.selfplayFallback == "local");
     // main's 50 keys, these two, arena_engines, selfplay_allocation, pipeline, arena_ladder,
-    // arena_allocation and readmit_seconds.
+    // arena_allocation, readmit_seconds, tail_takeover and arena_tail_engines.
     const std::string text = configToString(d);
-    assert(std::count(text.begin(), text.end(), '\n') == 58);
+    assert(std::count(text.begin(), text.end(), '\n') == 60);
     assert(contains(text, "\ninference_batch = 256\nselfplay_engines = \n"
                           "selfplay_fallback = local\n"));
     // A config.cfg written before the keys existed gets the defaults.
@@ -834,7 +834,7 @@ static void test_config_arena_ladder() {
     Config d;
     assert(d.arenaLadder);
     assert(contains(configToString(d), "\ngating_threshold = 0.55\narena_ladder = on\narena_allocation = static\n"
-                                      "readmit_seconds = 300\nsgf_per_generation = "));
+                                      "readmit_seconds = 300\ntail_takeover = false\narena_tail_engines = \nsgf_per_generation = "));
     // A config.cfg written before the key existed gets the default.
     assert(parseConfigText("filters = 96\n", "old.cfg").arenaLadder);
     Config c = parseConfigText("gating = true\narena_ladder = off\n", "t.cfg");
@@ -860,11 +860,64 @@ static void test_config_arena_ladder() {
     assert(threw);
 }
 
+// tail_takeover (false | true) and arena_tail_engines (an engine list),
+// after readmit_seconds. Both are tunable on resume.
+static void test_config_tail_takeover() {
+    Config d;
+    assert(!d.tailTakeover && d.arenaTailEngines.empty());
+    assert(contains(configToString(d), "\nreadmit_seconds = 300\ntail_takeover = false\narena_tail_engines = \n"));
+    const Config old = parseConfigText("filters = 96\n", "old.cfg");
+    assert(!old.tailTakeover && old.arenaTailEngines.empty());
+    Config c = parseConfigText("arena_allocation = dynamic\ntail_takeover = true\n"
+                               "arena_tail_engines = pc/cuda16:1, local/coreml_gpu:5\n", "t.cfg");
+    assert(c.tailTakeover && c.arenaTailEngines.size() == 2);
+    assert(c.arenaTailEngines[0].machine == "pc" && c.arenaTailEngines[0].backend == "cuda16");
+    assert(contains(configToString(c), "\ntail_takeover = true\narena_tail_engines = pc/cuda16:1, local/coreml_gpu:5\n"));
+    assert(configToString(parseConfigText(configToString(c), "rt")) == configToString(c));
+    checkConsistency(c);
+    applyOverride(c, "tail_takeover=false");
+    applyOverride(c, "arena_tail_engines=");
+    assert(!c.tailTakeover && c.arenaTailEngines.empty());
+    assert(contains(errorOf("tail_takeover = yes"), "tail_takeover"));
+    assert(contains(errorOf("arena_tail_engines = local/gpu:1"), "t.cfg:1: arena_tail_engines: "));
+    Config e;
+    applyOverride(e, "tail_takeover=true");
+    applyOverride(e, "arena_tail_engines=local/naive:1");
+    assert(architectureDiff(d, e).empty() && resumeLockedDiff(d, e).empty());
+
+    // A tail engine already in arena_engines is refused, by name.
+    Config k;
+    applyOverride(k, "arena_allocation=dynamic");
+    applyOverride(k, "arena_engines=local/metal:1, pc/cuda:2");
+    applyOverride(k, "arena_tail_engines=local/coreml_gpu:1, pc/cuda:1");
+    bool threw = false;
+    try {
+        checkConsistency(k);
+    } catch (const ConfigError& err) {
+        threw = contains(err.what(), "arena_tail_engines") && contains(err.what(), "pc/cuda") &&
+                contains(err.what(), "arena_engines");
+    }
+    assert(threw);
+    // Tail engines only exist in dynamic waves.
+    Config s;
+    applyOverride(s, "arena_tail_engines=pc/cuda:1");
+    threw = false;
+    try {
+        checkConsistency(s);
+    } catch (const ConfigError& err) {
+        threw = contains(err.what(), "arena_tail_engines") && contains(err.what(), "arena_allocation = dynamic");
+    }
+    assert(threw);
+    applyOverride(s, "arena_allocation=dynamic");
+    checkConsistency(s);
+}
+
 int main() {
     test_defaults();
     test_config_selfplay_keys();
     test_config_selfplay_allocation();
     test_config_arena_allocation_readmit();
+    test_config_tail_takeover();
     test_config_pipeline();
     test_config_arena_engines();
     test_config_arena_ladder();
