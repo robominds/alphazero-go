@@ -29,11 +29,39 @@
 // simulation can drive the very code the coordinator runs, and the
 // coordinator guards it with its own mutex.
 //
+// Tail takeover (setTakeover, off by default; never in forced mode). Once
+// no unstarted game is queued, an engine with a free slot may take over a
+// game another engine is still playing: it replays the game from the
+// start, the holder's copy is dropped, and the taker's copy is the one
+// kept. Progress and lengths are counted in evaluations. A candidate is a
+// game held by another engine, never taken over, not shadowed, with at
+// least kMinReports progress reports. For each:
+//
+//   L(w)   the mean length of the finished games longer than w, or
+//          1.25 w with fewer than kMinSample of them;
+//   R      the holder's time left, (L(p) - p) x s_f, where p is its
+//          copy's evaluations so far and s_f that copy's seconds per
+//          evaluation (its latest seconds / evaluations);
+//   T      the taker's time for a fresh copy, L0 x s_e, where L0 is the
+//          mean length of every finished game and s_e the taker's pace.
+//
+// The candidate with the largest R is taken over if T x kTakeoverMargin < R.
+// A taker whose pace is unknown (negative) plays a shadow copy of it
+// instead (a probe): the holder keeps the game, and once the shadow has
+// reported kMinReports times, resolveProbe commits (ownership moves) or
+// abandons (the game stays with its holder, still eligible). A game is
+// taken over at most once; an abandoned probe does not count. A taker
+// waits until each takeover or shadow of its own has reported
+// kMinReports times, so takeovers go one at a time. A copy the caller
+// drops (dropCopy) stays unacknowledged until its engine confirms it, and
+// that engine is not handed the game again before then.
+//
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #pragma once
 #include <deque>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace azgo {
@@ -42,6 +70,17 @@ class GameQueue {
 public:
     static constexpr int kWait = -1;   // ask again later
     static constexpr int kNone = -2;   // every game is finished: the engine's work is over
+    static constexpr int kMinReports = 2;            // a candidate's reports, a probe's before its decision
+    static constexpr int kMinSample = 5;             // finished games longer than p, for L(p)
+    static constexpr double kTakeoverMargin = 1.25;  // T x margin < R
+
+    // A takeover: the game, its holder, and whether it is only a probe
+    // (a shadow; the holder keeps the game). index == kWait: none.
+    struct Takeover {
+        int index = GameQueue::kWait;
+        int from = -1;
+        bool probe = false;
+    };
 
     // Games [0, games), every one queued; engine e (0, 1, ...) keeps at
     // most concurrency[e] in flight (each at least 1).
@@ -56,8 +95,10 @@ public:
     // or kNone. A retired engine gets kNone.
     int take(int engine, double now);
     // The engine finished `index` (verified) at `now`. std::logic_error if
-    // it does not hold that game.
+    // it does not hold that game. A shadow of it stays until dropShadow.
     void finished(int engine, int index, double now);
+    // The same, recording the game's length (its evaluations) for L.
+    void finished(int engine, int index, double now, long long evaluations);
     // The engine's game goes back to the queue (its engine failed).
     // std::logic_error if it does not hold that game.
     void requeue(int engine, int index);
@@ -74,14 +115,41 @@ public:
     // the next game). For comparison only: the simulation and the tests.
     void setHandoutRule(bool on) { rule_ = on; }
 
+    // ---- tail takeover ----
+    void setTakeover(bool on) { takeover_ = on; }   // off by default; ignored in forced mode
+    // A copy's progress: evaluations so far, seconds since that copy started.
+    // `engine` holds the game or shadows it; anything else is ignored (a late report).
+    void progress(int engine, int index, long long evaluations, double seconds);
+    // A game for `engine` to take over at `now`, given its pace (seconds per
+    // evaluation of one game; negative if unknown, which makes it a probe).
+    // On a takeover, ownership moves at once; the caller drops the holder's
+    // copy. index == kWait: nothing to take over.
+    Takeover takeOver(int engine, double secondsPerEvaluation, double now);
+    // The shadow (probe) of `index` on `engine` has reported kMinReports times:
+    // commit (ownership moves; Takeover::from = holder) or abandon (Takeover::index = kWait).
+    // Either way the shadow is gone. It abandons when the pace is unknown or
+    // the game has no holder any more (finished, or requeued).
+    // std::logic_error if `engine` does not shadow `index`.
+    Takeover resolveProbe(int engine, int index, double secondsPerEvaluation, double now);
+    void dropShadow(int engine, int index);           // the shadow ends without a decision (none: no-op)
+    int shadowOf(int index) const;                     // engine shadowing it, or -1
+    std::vector<int> shadows(int engine) const;        // ascending
+    void dropCopy(int engine, int index);              // a copy on engine was dropped: unacknowledged
+    void acknowledged(int engine, int index);          // its AZSD came, or the local worker abandoned it
+    bool unacknowledged(int engine, int index) const;
+    int takenOverBy(int engine) const;                 // games the engine took over (probes committed included)
+    int givenUpBy(int engine) const;                   // games taken over from the engine
+    double emptiedAt() const { return emptiedAt_; }    // when no unstarted game was last left, or -1
+
     int games() const { return static_cast<int>(owner_.size()); }
     int engines() const { return static_cast<int>(engines_.size()); }
     int queued() const { return static_cast<int>(pending_.size()) + forcedQueued_; }
     int finishedGames() const { return finished_; }
     bool done() const { return finished_ == games(); }
     bool retired(int engine) const;
+    // The games the engine holds plus its shadows: its occupied slots.
     int inFlight(int engine) const;
-    // The indices the engine holds, ascending.
+    // The indices the engine holds, ascending (not its shadows).
     std::vector<int> held(int engine) const;
     // Games the engine finished.
     int finishedBy(int engine) const;
@@ -92,17 +160,36 @@ public:
     double latency(int engine) const;
 
 private:
+    // One engine's playing of a game: its holder's, or a shadow.
+    struct Copy {
+        double start = 0;              // handout time
+        long long evaluations = 0;     // latest report
+        double seconds = 0;
+        int reports = 0;
+        bool takeover = false;         // a takeover's copy or a shadow: one at a time
+    };
     struct Engine {
         int concurrency = 1;
         bool retired = false;
-        std::map<int, double> inFlight;   // index -> handout time
+        std::map<int, Copy> inFlight;   // the games it holds
+        std::map<int, Copy> shadows;    // its probes
         double latencySum = 0;
         int latencyCount = 0, finished = 0;
+        int tookOver = 0, gaveUp = 0;
         std::deque<int> forced;           // forced mode: its queued games, in order
     };
     Engine& at(int engine);
     const Engine& at(int engine) const;
     bool inTime(int engine, double now) const;   // the handout rule
+    int occupied(const Engine& e) const {
+        return static_cast<int>(e.inFlight.size() + e.shadows.size());
+    }
+    // L(w): the expected length of a game that has reached w evaluations.
+    double expectedLength(double w) const;
+    // The holder's time left on its copy, or a negative number if unknown.
+    double timeLeft(const Copy& c) const;
+    // T: a fresh copy's time at this pace, L0 x secondsPerEvaluation.
+    double freshTime(double secondsPerEvaluation) const;
 
     std::vector<Engine> engines_;
     std::set<int> pending_;     // queued, lowest first
@@ -112,6 +199,14 @@ private:
     bool forcedMode_ = false;
     bool rule_ = true;
     int forcedQueued_ = 0;
+    // Tail takeover.
+    bool takeover_ = false;
+    std::vector<char> takenOver_;            // per game: once only
+    std::vector<int> shadow_;                // per game: the engine shadowing it, or -1
+    std::set<std::pair<int, int>> unacked_;  // (engine, index): dropped, not yet acknowledged
+    std::vector<long long> lengths_;         // finished games' evaluations
+    double lengthSum_ = 0;
+    double emptiedAt_ = -1;
 };
 
 } // namespace azgo

@@ -15,6 +15,8 @@ GameQueue::GameQueue(int games, std::vector<int> concurrency) {
     for (int c : concurrency) addEngine(c);
     owner_.assign(static_cast<size_t>(games), kQueued);
     player_.assign(static_cast<size_t>(games), -1);
+    takenOver_.assign(static_cast<size_t>(games), 0);
+    shadow_.assign(static_cast<size_t>(games), -1);
     for (int i = 0; i < games; ++i) pending_.insert(pending_.end(), i);
 }
 
@@ -23,6 +25,8 @@ GameQueue::GameQueue(const std::vector<int>& engineOfGame, std::vector<int> conc
     forcedMode_ = true;
     owner_.assign(engineOfGame.size(), kQueued);
     player_.assign(engineOfGame.size(), -1);
+    takenOver_.assign(engineOfGame.size(), 0);
+    shadow_.assign(engineOfGame.size(), -1);
     for (size_t i = 0; i < engineOfGame.size(); ++i) {
         const int e = engineOfGame[i];
         if (e < 0 || e >= engines())
@@ -63,7 +67,7 @@ bool GameQueue::inTime(int engine, double now) const {
     for (int f = 0; f < engines(); ++f) {
         const double lf = latency(f);
         if (lf < 0) continue;
-        for (const auto& [index, start] : at(f).inFlight) bound = std::max(bound, start + lf);
+        for (const auto& [index, copy] : at(f).inFlight) bound = std::max(bound, copy.start + lf);
     }
     if (now + mine <= bound) return true;
     // The games the other engines can still start and finish by then: a
@@ -74,9 +78,9 @@ bool GameQueue::inTime(int engine, double now) const {
         const Engine& other = at(f);
         const double lf = latency(f);
         if (f == engine || other.retired || lf < 0) continue;
-        for (const auto& [index, start] : other.inFlight)
-            if (std::max(now, start + lf) + lf <= bound) ++absorb;
-        const int free = other.concurrency - static_cast<int>(other.inFlight.size());
+        for (const auto& [index, copy] : other.inFlight)
+            if (std::max(now, copy.start + lf) + lf <= bound) ++absorb;
+        const int free = other.concurrency - occupied(other);
         if (free > 0 && now + lf <= bound) absorb += free;
     }
     return queued() > absorb;
@@ -85,7 +89,7 @@ bool GameQueue::inTime(int engine, double now) const {
 int GameQueue::take(int engine, double now) {
     Engine& e = at(engine);
     if (done() || e.retired) return kNone;
-    if (static_cast<int>(e.inFlight.size()) >= e.concurrency) return kWait;
+    if (occupied(e) >= e.concurrency) return kWait;
     int index;
     if (forcedMode_) {
         if (e.forced.empty()) return kWait;
@@ -93,13 +97,20 @@ int GameQueue::take(int engine, double now) {
         e.forced.pop_front();
         --forcedQueued_;
     } else {
-        if (pending_.empty()) return kWait;
+        // The lowest queued index this engine may play: not one it shadows,
+        // nor one whose dropped copy there is not yet acknowledged.
+        auto it = pending_.begin();
+        while (it != pending_.end() &&
+               (shadow_[static_cast<size_t>(*it)] == engine || unacknowledged(engine, *it)))
+            ++it;
+        if (it == pending_.end()) return kWait;
         if (rule_ && !inTime(engine, now)) return kWait;
-        index = *pending_.begin();
-        pending_.erase(pending_.begin());
+        index = *it;
+        pending_.erase(it);
     }
     owner_[static_cast<size_t>(index)] = engine;
-    e.inFlight[index] = now;
+    e.inFlight[index].start = now;
+    if (queued() == 0) emptiedAt_ = now;
     return index;
 }
 
@@ -109,13 +120,19 @@ void GameQueue::finished(int engine, int index, double now) {
     if (it == e.inFlight.end())
         throw std::logic_error("GameQueue: engine " + std::to_string(engine) + " finished game " +
                                std::to_string(index) + ", which it does not hold");
-    e.latencySum += std::max(0.0, now - it->second);
+    e.latencySum += std::max(0.0, now - it->second.start);
     ++e.latencyCount;
     ++e.finished;
     e.inFlight.erase(it);
     owner_[static_cast<size_t>(index)] = kFinished;
     player_[static_cast<size_t>(index)] = engine;
     ++finished_;
+}
+
+void GameQueue::finished(int engine, int index, double now, long long evaluations) {
+    finished(engine, index, now);
+    lengths_.push_back(evaluations);
+    lengthSum_ += static_cast<double>(evaluations);
 }
 
 void GameQueue::requeue(int engine, int index) {
@@ -151,11 +168,11 @@ void GameQueue::readmit(int engine) {
 
 bool GameQueue::retired(int engine) const { return at(engine).retired; }
 
-int GameQueue::inFlight(int engine) const { return static_cast<int>(at(engine).inFlight.size()); }
+int GameQueue::inFlight(int engine) const { return occupied(at(engine)); }
 
 std::vector<int> GameQueue::held(int engine) const {
     std::vector<int> out;
-    for (const auto& [index, start] : at(engine).inFlight) out.push_back(index);
+    for (const auto& [index, copy] : at(engine).inFlight) out.push_back(index);
     return out;
 }
 
@@ -170,5 +187,144 @@ double GameQueue::latency(int engine) const {
     const Engine& e = at(engine);
     return e.latencyCount > 0 ? e.latencySum / e.latencyCount : -1.0;
 }
+
+// ---- tail takeover ----------------------------------------------------------
+
+void GameQueue::progress(int engine, int index, long long evaluations, double seconds) {
+    Engine& e = at(engine);
+    Copy* copy = nullptr;
+    if (auto it = e.inFlight.find(index); it != e.inFlight.end()) copy = &it->second;
+    else if (auto sh = e.shadows.find(index); sh != e.shadows.end()) copy = &sh->second;
+    if (!copy) return;   // not its copy (any more): a late report
+    copy->evaluations = evaluations;
+    copy->seconds = seconds;
+    ++copy->reports;
+}
+
+double GameQueue::expectedLength(double w) const {
+    double sum = 0;
+    int count = 0;
+    for (long long n : lengths_)
+        if (static_cast<double>(n) > w) {
+            sum += static_cast<double>(n);
+            ++count;
+        }
+    return count >= kMinSample ? sum / count : 1.25 * w;
+}
+
+double GameQueue::timeLeft(const Copy& c) const {
+    if (c.evaluations <= 0 || c.seconds <= 0) return -1;
+    const double p = static_cast<double>(c.evaluations);
+    return (expectedLength(p) - p) * (c.seconds / p);
+}
+
+double GameQueue::freshTime(double secondsPerEvaluation) const {
+    return lengthSum_ / static_cast<double>(lengths_.size()) * secondsPerEvaluation;
+}
+
+GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation, double now) {
+    const Takeover none;
+    Engine& e = at(engine);
+    if (!takeover_ || forcedMode_ || done() || e.retired || queued() > 0) return none;
+    if (occupied(e) >= e.concurrency || lengths_.empty()) return none;
+    // One at a time: each takeover or shadow here has reported enough.
+    for (const auto& [index, copy] : e.inFlight)
+        if (copy.takeover && copy.reports < kMinReports) return none;
+    for (const auto& [index, copy] : e.shadows)
+        if (copy.reports < kMinReports) return none;
+    // The candidate with the largest time left on its holder (the lowest
+    // index of equals).
+    int best = -1, from = -1;
+    double bestLeft = 0;
+    for (int f = 0; f < engines(); ++f) {
+        if (f == engine) continue;
+        for (const auto& [index, copy] : at(f).inFlight) {
+            const size_t i = static_cast<size_t>(index);
+            if (takenOver_[i] || shadow_[i] >= 0 || copy.reports < kMinReports) continue;
+            if (unacknowledged(engine, index)) continue;
+            const double left = timeLeft(copy);
+            if (left > bestLeft || (left == bestLeft && left > 0 && index < best)) {
+                bestLeft = left;
+                best = index;
+                from = f;
+            }
+        }
+    }
+    if (best < 0) return none;
+    if (secondsPerEvaluation < 0) {
+        // Unknown pace: a probe. The holder keeps the game.
+        Copy& shadow = e.shadows[best];
+        shadow.start = now;
+        shadow.takeover = true;
+        shadow_[static_cast<size_t>(best)] = engine;
+        return {best, from, true};
+    }
+    if (!(freshTime(secondsPerEvaluation) * kTakeoverMargin < bestLeft)) return none;
+    Engine& holder = at(from);
+    holder.inFlight.erase(best);
+    ++holder.gaveUp;
+    Copy& copy = e.inFlight[best];
+    copy.start = now;
+    copy.takeover = true;
+    ++e.tookOver;
+    owner_[static_cast<size_t>(best)] = engine;
+    takenOver_[static_cast<size_t>(best)] = 1;
+    return {best, from, false};
+}
+
+GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double secondsPerEvaluation, double) {
+    Engine& e = at(engine);
+    auto it = e.shadows.find(index);
+    if (it == e.shadows.end())
+        throw std::logic_error("GameQueue: engine " + std::to_string(engine) + " resolved a probe of game " +
+                               std::to_string(index) + ", which it does not shadow");
+    const Copy shadow = it->second;
+    e.shadows.erase(it);
+    shadow_[static_cast<size_t>(index)] = -1;
+    const Takeover none;
+    const int from = owner_[static_cast<size_t>(index)];
+    if (secondsPerEvaluation < 0 || from < 0 || from == engine || lengths_.empty()) return none;
+    Engine& holder = at(from);
+    auto held = holder.inFlight.find(index);
+    if (held == holder.inFlight.end()) return none;
+    const double left = timeLeft(held->second);
+    if (left < 0 || !(freshTime(secondsPerEvaluation) * kTakeoverMargin < left)) return none;
+    // Commit: the shadow becomes the game's copy.
+    holder.inFlight.erase(held);
+    ++holder.gaveUp;
+    e.inFlight[index] = shadow;
+    ++e.tookOver;
+    owner_[static_cast<size_t>(index)] = engine;
+    takenOver_[static_cast<size_t>(index)] = 1;
+    return {index, from, false};
+}
+
+void GameQueue::dropShadow(int engine, int index) {
+    if (at(engine).shadows.erase(index) > 0) shadow_[static_cast<size_t>(index)] = -1;
+}
+
+int GameQueue::shadowOf(int index) const {
+    if (index < 0 || index >= games()) throw std::logic_error("GameQueue: no game " + std::to_string(index));
+    return shadow_[static_cast<size_t>(index)];
+}
+
+std::vector<int> GameQueue::shadows(int engine) const {
+    std::vector<int> out;
+    for (const auto& [index, copy] : at(engine).shadows) out.push_back(index);
+    return out;
+}
+
+void GameQueue::dropCopy(int engine, int index) {
+    at(engine);   // verifies the engine
+    unacked_.insert({engine, index});
+}
+
+void GameQueue::acknowledged(int engine, int index) { unacked_.erase({engine, index}); }
+
+bool GameQueue::unacknowledged(int engine, int index) const { return unacked_.count({engine, index}) > 0; }
+
+int GameQueue::takenOverBy(int engine) const { return at(engine).tookOver; }
+
+int GameQueue::givenUpBy(int engine) const { return at(engine).gaveUp; }
 
 } // namespace azgo
