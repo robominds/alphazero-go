@@ -955,6 +955,151 @@ static void test_fingerprint_note_skips_unplayed_rows() {
     assert(contains(changed.str(), "note: the fingerprint of local/naive changed from \"naive; another machine\""));
 }
 
+// ---- tail takeover ----
+// The records are one engine's whatever is taken over, since a taker
+// replays a game from its start with the same seed, and every engine here
+// has one arithmetic (naive). Two local engines are both named local/naive:
+// slowEngine slows the first item of a name, and the reports (list order)
+// tell the two apart.
+static constexpr double kSlow = 0.001;   // seconds slept per evaluation: many times a plain one
+
+// Games long enough to report their progress (every 10 x simulations
+// evaluations, about 10 moves) several times before they end: 7x7, played
+// out without resignation (5x5 games end after about two reports).
+static void longGames(Fixture& f) {
+    f.cfg.boardSize = 7;
+    Network net(f.cfg.netConfig(), 33);
+    saveNetwork(net, f.netPath);
+    f.sp.resignation = false;
+    f.sp.maxMoves = 98;
+}
+
+// Takeover off: a slow engine changes nothing but time.
+static void test_takeover_off_is_unchanged() {
+    Fixture f("takeover_off");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, local/naive:2");
+    applyOverride(f.cfg, "tail_takeover=false");
+    distributed_probe::slowEngine("local/naive", kSlow);
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(), HostsFile{}, &log);
+    c.preflight();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(!contains(log.str(), "took over") && !contains(log.str(), "probe of") && !contains(log.str(), ": tail "));
+    for (const SliceReport& r : c.reports()) assert(r.note.empty());
+    distributed_probe::reset();
+}
+
+// The games of a log's "took over game I from E" notes.
+static std::vector<int> takenOver(const std::string& log) {
+    std::vector<int> out;
+    const std::string mark = "took over game ";
+    for (size_t at = log.find(mark); at != std::string::npos; at = log.find(mark, at + 1))
+        out.push_back(std::atoi(log.c_str() + at + mark.size()));
+    return out;
+}
+
+// Takeover on: the fast engine B takes over the slow engine A's last games;
+// the records are still one engine's, and the reports say who took over what.
+static void test_takeover_local_slow_engine() {
+    Fixture f("takeover_local");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, local/naive:2");
+    applyOverride(f.cfg, "tail_takeover=true");
+    distributed_probe::slowEngine("local/naive", kSlow);   // A, the first item; B is fast
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(), HostsFile{}, &log);
+    c.preflight();
+    const auto start = std::chrono::steady_clock::now();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    checkBookkeeping(c, 12);
+    const std::vector<int> games = takenOver(log.str());
+    assert(!games.empty());
+    assert(contains(log.str(), "note: generation 1: local/naive took over game ") &&
+           contains(log.str(), " evaluations in; predicted ") && contains(log.str(), "h left there, "));
+    assert(contains(log.str(), "note: generation 1: tail ") && contains(log.str(), " games taken over)\n"));
+    // Every taken-over game was finished by B (its name is A's too: the
+    // reports, in list order, say which engine gave games up).
+    for (int i : games) assert(c.assignment()[static_cast<size_t>(i)] == "local/naive");
+    const std::string count = std::to_string(games.size());
+    assert(c.reports()[0].note == "took over 0; gave up " + count);
+    assert(c.reports()[1].note == "took over " + count + "; gave up 0");
+    assert(seconds < 20);
+    distributed_probe::reset();
+}
+
+// A slow remote (runStreamJob in process) that starts every game, and a
+// local engine that joins with none left to start, so it does not know its
+// pace: it probes a game, commits, and then takes the others over. The
+// session gets `drop`s, consumes their AZSDs and ends cleanly.
+static void test_takeover_remote_victim() {
+    Fixture f("takeover_remote");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    applyOverride(f.cfg, "tail_takeover=true");
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("fake/naive", kSlow);
+    distributed_probe::delaySlice("local/naive", 0.5);   // the remote has every game by then
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake", "cpu_workers=12"), "h"), &log);
+    c.preflight();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(contains(log.str(), "note: generation 1: probe of game ") && contains(log.str(), ": committed\n"));
+    assert(contains(log.str(), "local/naive took over game ") && contains(log.str(), " from fake/naive ("));
+    const std::string count = std::to_string(takenOver(log.str()).size());
+    assert(c.reports()[0].note == "took over " + count + "; gave up 0");
+    assert(c.reports()[1].engine == "fake/naive" && c.reports()[1].note == "took over 0; gave up " + count);
+    assert(!contains(log.str(), "stream failed"));
+    distributed_probe::reset();
+}
+
+// A taker slower than the holder: its probes are abandoned (the holder
+// finishes first, or the measured pace does not pass the rule), nothing is
+// taken over, and the remote's records are kept.
+static void test_takeover_probe_abandoned() {
+    Fixture f("takeover_abandoned");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
+    applyOverride(f.cfg, "tail_takeover=true");
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("fake/naive", kSlow);
+    distributed_probe::slowEngine("local/naive", 8 * kSlow);
+    distributed_probe::delaySlice("local/naive", 0.5);
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake", "cpu_workers=12"), "h"), &log);
+    c.preflight();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    assert(contains(log.str(), ": abandoned\n") && !contains(log.str(), "took over") &&
+           !contains(log.str(), ": committed"));
+    assert(c.reports()[1].slice.count == 12 && c.reports()[1].note.empty() && c.reports()[0].note.empty());
+    assert(!contains(log.str(), "stream failed"));
+    distributed_probe::reset();
+}
+
+// A forced assignment never takes over, however slow an engine.
+static void test_takeover_forced_assignment_never() {
+    Fixture f("takeover_forced");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:1");
+    applyOverride(f.cfg, "tail_takeover=true");
+    std::vector<std::string> forced;
+    for (int i = 0; i < 12; ++i) forced.push_back(i % 3 == 0 ? "fake/naive" : "local/naive");
+    distributed_probe::forceAssignment(4, forced);
+    distributed_probe::slowEngine("local/naive", kSlow / 2);
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake"), "h"), &log);
+    c.preflight();
+    assert(sameRecords(f.play(c, 4), f.whole(4)));
+    assert(c.assignment() == forced);
+    assert(!contains(log.str(), "took over") && !contains(log.str(), "probe of") && !contains(log.str(), ": tail "));
+    for (const SliceReport& r : c.reports()) assert(r.note.empty());
+    distributed_probe::reset();
+}
+
 int main() {
     test_local_engines();
     test_fake_remote();
@@ -978,6 +1123,11 @@ int main() {
     test_ssh_lost_connection_lines();
     test_lost_connection_by_exit_status();
     test_readmit_fingerprint_change();
+    test_takeover_off_is_unchanged();
+    test_takeover_local_slow_engine();
+    test_takeover_remote_victim();
+    test_takeover_probe_abandoned();
+    test_takeover_forced_assignment_never();
     std::printf("test_dynamic_selfplay: OK\n");
     return 0;
 }

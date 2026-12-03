@@ -178,5 +178,10 @@ private:
 // SIGPIPE.
 int runStreamJob(const std::string& jobPath, const std::string& backend, int workers, int inferenceBatch,
                  int inFd, int outFd, std::ostream& err);
+// Tests only (InProcessTransport, for distributed_probe::slowEngine): the
+// same, each network evaluation slowed by `evaluationDelay` seconds per
+// position (EngineRun::evaluationDelay). The selfplay app never calls it.
+int runStreamJob(const std::string& jobPath, const std::string& backend, int workers, int inferenceBatch,
+                 int inFd, int outFd, std::ostream& err, double evaluationDelay);
 
 } // namespace azgo

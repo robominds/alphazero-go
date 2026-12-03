@@ -49,8 +49,8 @@ namespace {
 class EngineEvaluator : public Evaluator {
 public:
     EngineEvaluator(Evaluator& inner, const std::atomic<bool>* cancel, const std::atomic<bool>& stop,
-                    GameWatch& watch)
-        : inner_(inner), cancel_(cancel), stop_(stop), watch_(watch) {}
+                    GameWatch& watch, double delay = 0)
+        : inner_(inner), cancel_(cancel), stop_(stop), watch_(watch), delay_(delay) {}
     int boardSize() const override { return inner_.boardSize(); }
     int history() const override { return inner_.history(); }
     int maxBatch() const override { return inner_.maxBatch(); }
@@ -58,6 +58,7 @@ public:
         if ((cancel_ && cancel_->load(std::memory_order_relaxed)) || stop_.load(std::memory_order_relaxed))
             throw SliceCancelled();
         if (watch_.dropped()) throw GameDropped();
+        if (delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay_ * B));
         inner_.evaluate(input, B, logits, values);
         count_ += B;
         watch_.advance(count_ - gameBase_);
@@ -70,6 +71,7 @@ private:
     const std::atomic<bool>* cancel_;
     const std::atomic<bool>& stop_;
     GameWatch& watch_;
+    const double delay_;   // EngineRun::evaluationDelay
     long long count_ = 0, gameBase_ = 0;
 };
 
@@ -125,7 +127,7 @@ void playSelfPlayQueue(const Network& net, const SelfPlayConfig& sp, uint64_t se
         try {
             setThreadQos(run.qos);
             GameWatch watch;
-            EngineEvaluator ev(evaluators.forWorker(w), run.cancel, stop, watch);
+            EngineEvaluator ev(evaluators.forWorker(w), run.cancel, stop, watch, run.evaluationDelay);
             while (!stop) {
                 const int i = source.next();
                 if (i < 0) break;

@@ -211,8 +211,8 @@ void checkMatch(const ArenaPlayer& a, const ArenaPlayer& b, const ArenaConfig& c
 class QueueEvaluator : public Evaluator {
 public:
     QueueEvaluator(Evaluator& inner, const std::atomic<bool>* cancel, const std::atomic<bool>& stop,
-                   long long& count, GameWatch& watch)
-        : inner_(inner), cancel_(cancel), stop_(stop), count_(count), watch_(watch) {}
+                   long long& count, GameWatch& watch, double delay = 0)
+        : inner_(inner), cancel_(cancel), stop_(stop), count_(count), watch_(watch), delay_(delay) {}
     int boardSize() const override { return inner_.boardSize(); }
     int history() const override { return inner_.history(); }
     int maxBatch() const override { return inner_.maxBatch(); }
@@ -220,6 +220,7 @@ public:
         if ((cancel_ && cancel_->load(std::memory_order_relaxed)) || stop_.load(std::memory_order_relaxed))
             throw SliceCancelled();
         if (watch_.dropped()) throw GameDropped();
+        if (delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay_ * B));
         inner_.evaluate(input, B, logits, values);
         count_ += B;
         watch_.advance(count_);
@@ -230,6 +231,7 @@ private:
     const std::atomic<bool>& stop_;
     long long& count_;
     GameWatch& watch_;
+    const double delay_;   // EngineRun::evaluationDelay
 };
 
 // What a set of ranges needs before any game: every network of the set
@@ -440,7 +442,8 @@ void playArenaQueue(const std::vector<ArenaGameRange>& wave, const ArenaConfig& 
                     for (int p = 0; p < 2; ++p)
                         fillSeat(seats[p], plan, r, p, evaluators, w,
                                  [&](Evaluator& shared) -> std::unique_ptr<Evaluator> {
-                                     return std::make_unique<QueueEvaluator>(shared, run.cancel, stop, count, watch);
+                                     return std::make_unique<QueueEvaluator>(shared, run.cancel, stop, count,
+                                                                             watch, run.evaluationDelay);
                                  });
                     ArenaGameResult result;
                     bool dropped = false;

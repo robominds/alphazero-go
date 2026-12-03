@@ -278,11 +278,12 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
         shadow.takeover = true;
         shadow.holder = from;
         shadow_[static_cast<size_t>(best)] = engine;
-        return {best, from, true};
+        return {best, from, true, at(from).inFlight.at(best).evaluations, bestLeft, -1};
     }
     if (!(freshTime(secondsPerEvaluation) * kTakeoverMargin < bestLeft)) return none;
     if (defers(engine, secondsPerEvaluation, best, from, bestLeft, now)) return none;
     Engine& holder = at(from);
+    const long long evaluations = holder.inFlight.at(best).evaluations;
     holder.inFlight.erase(best);
     ++holder.gaveUp;
     Copy& copy = e.inFlight[best];
@@ -291,7 +292,7 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
     ++e.tookOver;
     owner_[static_cast<size_t>(best)] = engine;
     takenOver_[static_cast<size_t>(best)] = 1;
-    return {best, from, false};
+    return {best, from, false, evaluations, bestLeft, freshTime(secondsPerEvaluation)};
 }
 
 GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double secondsPerEvaluation, double now) {
@@ -316,6 +317,7 @@ GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double second
     const double left = timeLeft(held->second);
     if (left < 0 || !(freshTime(secondsPerEvaluation) * kTakeoverMargin < left)) return none;
     // Commit: the shadow becomes the game's copy.
+    const long long evaluations = held->second.evaluations;
     holder.inFlight.erase(held);
     ++holder.gaveUp;
     shadow.holder = -1;
@@ -323,7 +325,7 @@ GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double second
     ++e.tookOver;
     owner_[static_cast<size_t>(index)] = engine;
     takenOver_[static_cast<size_t>(index)] = 1;
-    return {index, from, false};
+    return {index, from, false, evaluations, left, freshTime(secondsPerEvaluation)};
 }
 
 void GameQueue::dropShadow(int engine, int index) {

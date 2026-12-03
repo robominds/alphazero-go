@@ -52,6 +52,10 @@ struct EngineRun {
     // A queue's games report progress each time their evaluations cross a
     // multiple of this (GameSource::progress); 0 means never.
     long long progressEvery = 0;
+    // Tests only (distributed_probe::slowEngine): a queue worker sleeps this
+    // long per position before each evaluation; 0 means never. It changes
+    // when a game ends, never what it computes.
+    double evaluationDelay = 0;
 };
 
 // What a queue worker throws, inside a game, when that game's drop flag

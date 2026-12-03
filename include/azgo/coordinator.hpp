@@ -42,6 +42,7 @@
 #include "azgo/config.hpp"
 #include "azgo/engines.hpp"
 #include "azgo/network.hpp"
+#include "azgo/pace_board.hpp"
 #include "azgo/selfplay.hpp"
 #include "azgo/selfplay_slice.hpp"
 #include "azgo/subprocess.hpp"
@@ -436,9 +437,21 @@ private:
     // two sessions again, the next attempt numbers; an engine retired while
     // its machine answers, for any other failure, stays retired. Records are merged by index;
     // reports and assignment() say who played what.
+    // With tail_takeover = true (never in a forced assignment), an engine
+    // with a free slot and no unstarted game left may take over a game
+    // another engine is playing (GameQueue::takeOver, at its pace on pace_):
+    // it replays the game from the start, the holder's copy is dropped, and
+    // the taker's record is the one kept. A note goes to the log for each
+    // takeover and probe, and one for the tail's length; the reports' notes
+    // add "took over N; gave up M".
     std::vector<GameRecord> playDynamic(int g, const std::string& networkPath, const Network& net,
                                         const SelfPlayConfig& sp, int games);
     struct DynamicPhase;   // its state and machinery, any kind of phase, in coordinator.cpp
+    // tail_takeover: each engine's pace (azgo/pace_board.hpp), one board for
+    // the self-play and arena phases that may run at once, each phase under
+    // an id of its own.
+    PaceBoard pace_;
+    std::atomic<int> phaseIds_{0};
     int arenaGeneration_ = 0, arenaWave_ = 0;
     std::vector<SliceReport> arenaReports_;
     std::vector<ArenaGameResult> arenaGames_;
@@ -499,6 +512,12 @@ void readmitSeconds(double seconds);
 // Dynamic allocation: each readmission probe of the engine's machine (its
 // reachability, while the engine waits to be readmitted) takes this long.
 void slowProbe(const std::string& engine, double seconds);
+// Dynamic allocation: each network evaluation of the engine is slowed by
+// this many seconds per position (EngineRun::evaluationDelay): a local
+// engine's workers (a name stands for the first engine item of that name),
+// and a remote engine's stream when it runs in process
+// (useInProcessTransport). 0: not slowed.
+void slowEngine(const std::string& engine, double secondsPerEvaluation);
 void reset();
 } // namespace distributed_probe
 

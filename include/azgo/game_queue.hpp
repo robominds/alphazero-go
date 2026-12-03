@@ -88,11 +88,16 @@ public:
     static constexpr double kPaceFreshSeconds = 300; // a pace passed this recently is known
 
     // A takeover: the game, its holder, and whether it is only a probe
-    // (a shadow; the holder keeps the game). index == kWait: none.
+    // (a shadow; the holder keeps the game). index == kWait: none. What the
+    // rule saw, for notes: the holder's copy's evaluations, R (its time
+    // left) and T (a fresh copy's time here; negative when the pace is
+    // unknown, as for a probe).
     struct Takeover {
         int index = GameQueue::kWait;
         int from = -1;
         bool probe = false;
+        long long evaluations = 0;
+        double left = -1, fresh = -1;
     };
 
     // Games [0, games), every one queued; engine e (0, 1, ...) keeps at

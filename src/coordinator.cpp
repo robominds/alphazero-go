@@ -269,6 +269,7 @@ constexpr double kEndTimeout = 120;   // a session's longest wait after `end`
 double gEndTimeout = kEndTimeout;
 double gReadmitSeconds = -1;              // < 0: the config's readmit_seconds
 std::map<std::string, double> gSlowProbes;
+std::map<std::string, double> gSlowEngines;   // engine -> seconds per evaluation
 
 enum class ProbeFailure { None, Exit, Timeout, Corrupt };
 
@@ -323,6 +324,11 @@ double probeSlowProbe(const std::string& engine) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     auto it = gSlowProbes.find(engine);
     return it == gSlowProbes.end() ? 0.0 : it->second;
+}
+double probeSlowEngine(const std::string& engine) {
+    std::lock_guard<std::mutex> lock(gProbeMutex);
+    auto it = gSlowEngines.find(engine);
+    return it == gSlowEngines.end() ? 0.0 : it->second;
 }
 std::vector<std::string> probeForced(int g) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
@@ -1101,6 +1107,22 @@ std::vector<GameRecord> Coordinator::play(int g, const std::string& networkPath,
 // threads sleep on `wake`, which every change to the queue notifies, and
 // wake up at least every kDynamicPoll seconds, since the handout rule
 // depends on time.
+//
+// Tail takeover (tail_takeover = true, never in a forced assignment): an
+// engine with a free slot and no unstarted game left asks the queue for a
+// game to take over (GameQueue::takeOver, at its pace on the coordinator's
+// pace board) and plays it like a handout. Every copy of a game reports its
+// progress (a local worker's GameSource::progress, a stream's AZSP) to the
+// queue and the board; a probe is resolved once its shadow has reported
+// kMinReports times. A copy that loses its game (the holder's, after a
+// takeover or a committed probe; the taker's shadow, after an abandoned
+// probe or once the holder finished) is dropped: the queue marks it
+// unacknowledged, a local worker sees its flag, a session gets `drop i`
+// (before any later command, `end` included), and its checker learns of it
+// before the reader takes its next frame, so its AZSD is expected. The AZSD,
+// a local worker's abandon or late finish, or the session's end
+// acknowledges it. A finished copy that is not the game's holder is never a
+// record: discarded, not counted, not an error.
 struct Coordinator::DynamicPhase {
     static constexpr double kDynamicPoll = 0.5;
     static constexpr double kProbePoll = 0.05;   // a waiting engine looking for its probe's answer
@@ -1117,6 +1139,16 @@ struct Coordinator::DynamicPhase {
         std::string why;               // the last failure
         bool retired = false;
         std::exception_ptr error;
+        // Tail takeover. Its name on the pace board: its own, with "#n" for
+        // the n-th engine of a name that an earlier engine of the phase has.
+        std::string board;
+        // A remote engine's dropped copies: `drop i` still to be sent (the
+        // feeder), and still to be told to the session's checker (the
+        // reader, before its next frame).
+        std::vector<int> toSend, toCheck;
+        // A local engine's drop flags, by game: made at each handout (and
+        // replaced at the next handout of that game here, once its copy let go).
+        std::map<int, std::shared_ptr<std::atomic<bool>>> flags;
     };
 
     Coordinator& c;
@@ -1147,6 +1179,15 @@ struct Coordinator::DynamicPhase {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     bool fallbackJoined = false;
     bool forcedMode = false;   // a forced assignment: no engine retires, none is readmitted
+    // Tail takeover: on (tail_takeover, not forced), this phase's id on the
+    // pace board, the progress interval of local engines (the kind's: 10 x
+    // simulations), each shadow's reports (engine, game), and when the last
+    // game came back.
+    bool takeover = false;
+    int phaseId = 0;
+    long long progressEvery = 0;
+    std::map<std::pair<size_t, int>, int> shadowReports;
+    double lastBack = 0;
 
     // The engines: every item of `list` with a share, in list order; their
     // default concurrency follows the share. Then the fallback engine,
@@ -1189,6 +1230,14 @@ struct Coordinator::DynamicPhase {
         } else {
             queue = std::make_unique<GameQueue>(games, concurrency);
         }
+        takeover = c.cfg_.tailTakeover && !forcedMode;
+        queue->setTakeover(takeover);
+        phaseId = c.phaseIds_++;
+        for (size_t k = 0; k < engines.size(); ++k) {
+            int earlier = 0;
+            for (size_t j = 0; j < k; ++j) earlier += engines[j].spec.name() == engines[k].spec.name() ? 1 : 0;
+            engines[k].board = engines[k].spec.name() + (earlier ? "#" + std::to_string(earlier + 1) : "");
+        }
     }
 
     bool anyRemote() const {
@@ -1201,33 +1250,199 @@ struct Coordinator::DynamicPhase {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     }
 
-    // Under the mutex: engine k was handed a game.
-    void handedOut(size_t k) {
-        if (engines[k].first < 0) engines[k].first = now();
+    // Whether engine k is the first of the phase's engines with its name.
+    bool firstOfName(size_t k) const {
+        for (size_t j = 0; j < k; ++j)
+            if (engines[j].spec.name() == engines[k].spec.name()) return false;
+        return true;
     }
 
-    // Under the mutex: game i of engine k came back, verified; its record
-    // goes to records[i].
+    // Under the mutex: engine k was handed game i (takeoverCopy: a takeover's
+    // or a probe's copy).
+    void handedOut(size_t k, int i, bool takeoverCopy = false) {
+        Engine& e = engines[k];
+        if (e.first < 0) e.first = now();
+        if (!takeover) return;
+        c.pace_.started(e.board, phaseId, i, takeoverCopy);
+        if (e.machine.local()) e.flags[i] = std::make_shared<std::atomic<bool>>(false);
+    }
+
+    // Under the mutex: whether engine k holds game i (not a shadow of it).
+    bool holds(size_t k, int i) const {
+        const std::vector<int> held = queue->held(static_cast<int>(k));
+        return std::binary_search(held.begin(), held.end(), i);
+    }
+
+    // Under the mutex: game i of engine k came back, verified, with its
+    // evaluations; its record goes to records[i]. A shadow of it elsewhere
+    // is dropped: the holder's copy is kept.
     template <class Record>
-    void gameBack(size_t k, int i, Record record, std::vector<Record>& records) {
+    void gameBack(size_t k, int i, Record record, long long evaluations, std::vector<Record>& records) {
         records[static_cast<size_t>(i)] = std::move(record);
-        queue->finished(static_cast<int>(k), i, now());
-        engines[k].last = now();
+        queue->finished(static_cast<int>(k), i, now(), evaluations);
+        engines[k].last = lastBack = now();
+        if (takeover) {
+            c.pace_.ended(engines[k].board, phaseId, i);
+            const int s = queue->shadowOf(i);
+            if (s >= 0) {
+                queue->dropShadow(s, i);
+                shadowReports.erase({static_cast<size_t>(s), i});
+                dropCopy(static_cast<size_t>(s), i);
+                probeNote(static_cast<size_t>(s), i, false);
+            }
+        }
         wake.notify_all();
     }
 
+    // What engine k's finished copy of game i is (under the mutex):
+    // a record (k holds the game); not one (late: a frame of a copy whose
+    // drop its session's checker knows; a copy dropped, not yet
+    // acknowledged; k's shadow of it, its probe unresolved, which ends
+    // here); or not asked of k at all.
+    enum class Back { Record, NotRecord, NotAsked };
+    Back finishedCopy(size_t k, int i, bool late) {
+        if (late) return Back::NotRecord;
+        if (holds(k, i)) return Back::Record;
+        Engine& e = engines[k];
+        if (takeover && queue->shadowOf(i) == static_cast<int>(k)) {
+            // The probe ends unresolved; its copy is no record (keeping it
+            // would be racing). A local worker has let it go; a session is
+            // told to drop it, so it may be asked for the game again.
+            queue->dropShadow(static_cast<int>(k), i);
+            shadowReports.erase({k, i});
+            c.pace_.ended(e.board, phaseId, i);
+            if (!e.machine.local()) dropCopy(k, i);
+            probeNote(k, i, false);
+            wake.notify_all();
+            return Back::NotRecord;
+        }
+        if (queue->unacknowledged(static_cast<int>(k), i)) {
+            // A local worker that finished the game as its flag was set: it
+            // let it go. A session's AZSD for it is still to come.
+            if (e.machine.local()) letGo(k, i);
+            return Back::NotRecord;
+        }
+        return Back::NotAsked;
+    }
+
     // Game i of remote engine k's session, as its checker read it (takes the
-    // mutex). Refused unless the session holds it; then counted, and back.
+    // mutex): counted and back if the session holds it; discarded if it is
+    // no record (finishedCopy); refused if it was not asked of the session.
     template <class Record>
-    void streamedBack(size_t k, int i, Record record, long long positions, long long evaluations,
+    void streamedBack(size_t k, int i, bool late, Record record, long long positions, long long evaluations,
                       std::vector<Record>& records) {
         std::lock_guard<std::mutex> lock(mutex);
-        const std::vector<int> held = queue->held(static_cast<int>(k));
-        if (!std::binary_search(held.begin(), held.end(), i))
+        switch (finishedCopy(k, i, late)) {
+        case Back::NotRecord: return;
+        case Back::NotAsked:
             throw SliceError("stream: game " + std::to_string(i) + " was not asked of this session");
+        case Back::Record: break;
+        }
         engines[k].report.stats.positions += positions;
         engines[k].report.stats.evaluations += evaluations;
-        gameBack(k, i, std::move(record), records);
+        gameBack(k, i, std::move(record), evaluations, records);
+    }
+
+    // ---- tail takeover (each under the mutex) ----
+
+    // Engine k's copy of game i is dropped: unacknowledged until k lets it
+    // go; a local worker's flag is set, a session gets `drop i`.
+    void dropCopy(size_t k, int i) {
+        queue->dropCopy(static_cast<int>(k), i);
+        Engine& e = engines[k];
+        if (e.machine.local()) {
+            auto it = e.flags.find(i);
+            if (it != e.flags.end()) it->second->store(true);
+            else letGo(k, i);   // no copy running there
+        } else {
+            e.toSend.push_back(i);
+            e.toCheck.push_back(i);
+        }
+        wake.notify_all();
+    }
+
+    // Engine k let its dropped copy of game i go (an AZSD, a local worker's
+    // abandon or late finish, or its session's end).
+    void letGo(size_t k, int i) {
+        queue->acknowledged(static_cast<int>(k), i);
+        c.pace_.ended(engines[k].board, phaseId, i);
+        wake.notify_all();
+    }
+
+    // Engine k's copy of game i has made `evaluations` evaluations in
+    // `seconds`: to the queue and the pace board, unless the copy is no
+    // longer k's (a dropped copy's late report). A shadow that has reported
+    // kMinReports times is resolved at k's pace now.
+    void progressed(size_t k, int i, long long evaluations, double seconds) {
+        if (!takeover) return;
+        const bool shadow = queue->shadowOf(i) == static_cast<int>(k);
+        if (!shadow && !holds(k, i)) return;
+        const std::string& name = engines[k].board;
+        queue->progress(static_cast<int>(k), i, evaluations, seconds);
+        c.pace_.report(name, phaseId, i, evaluations, seconds);
+        wake.notify_all();   // a game may have become one to take over, a pace known
+        if (!shadow || ++shadowReports[{k, i}] < GameQueue::kMinReports) return;
+        shadowReports.erase({k, i});
+        const GameQueue::Takeover t = queue->resolveProbe(static_cast<int>(k), i, c.pace_.pace(name), now());
+        if (t.index < 0) {
+            dropCopy(k, i);   // the taker's shadow
+            probeNote(k, i, false);
+            return;
+        }
+        dropCopy(static_cast<size_t>(t.from), i);   // the holder's copy
+        probeNote(k, i, true);
+        tookOverNote(k, t);
+    }
+
+    // A game for engine k to take over, or -1: only with no unstarted game
+    // left, and while no takeover or probe of k's (in either phase) awaits
+    // its reports. The holder's copy is dropped; a probe's shadow is
+    // played while the holder keeps the game.
+    int tryTakeover(size_t k) {
+        if (!takeover || queue->queued() > 0) return -1;
+        const std::string& name = engines[k].board;
+        if (c.pace_.pending(name)) return -1;
+        const GameQueue::Takeover t = queue->takeOver(static_cast<int>(k), c.pace_.pace(name), now());
+        if (t.index < 0) return -1;
+        handedOut(k, t.index, true);
+        if (t.probe) {
+            shadowReports[{k, t.index}] = 0;
+        } else {
+            dropCopy(static_cast<size_t>(t.from), t.index);
+            tookOverNote(k, t);
+        }
+        return t.index;
+    }
+
+    // Engine k's session ended (failed, or after `end`): its shadows end,
+    // and its dropped copies are let go, since the process is gone.
+    void sessionGone(size_t k) {
+        Engine& e = engines[k];
+        if (!takeover) return;
+        for (int i : queue->shadows(static_cast<int>(k))) {
+            queue->dropShadow(static_cast<int>(k), i);
+            shadowReports.erase({k, i});
+            c.pace_.ended(e.board, phaseId, i);
+            probeNote(k, i, false);
+        }
+        for (int i = 0; i < games; ++i)
+            if (queue->unacknowledged(static_cast<int>(k), i)) letGo(k, i);
+        e.toSend.clear();
+        e.toCheck.clear();
+    }
+
+    void tookOverNote(size_t k, const GameQueue::Takeover& t) {
+        char text[256];
+        std::snprintf(text, sizeof text,
+                      "%s took over game %d from %s (%lld evaluations in; predicted %.1fh left there, %.1fh here)",
+                      engines[k].spec.name().c_str(), t.index, engines[static_cast<size_t>(t.from)].spec.name().c_str(),
+                      t.evaluations, t.left / 3600, t.fresh / 3600);
+        note(text);
+    }
+
+    void probeNote(size_t k, int i, bool committed) {
+        note("probe of game " + std::to_string(i) + " on " + engines[k].spec.name() + ": " +
+             (committed ? "committed" : "abandoned"));
     }
 
     void note(const std::string& text) {
@@ -1257,16 +1472,35 @@ struct Coordinator::DynamicPhase {
                 if (p_.stop) return -1;
                 const int i = p_.queue->take(static_cast<int>(k_), p_.now());
                 if (i >= 0) {
-                    p_.handedOut(k_);
+                    p_.handedOut(k_, i);
                     return i;
                 }
                 if (i == GameQueue::kNone) return -1;
+                const int taken = p_.tryTakeover(k_);
+                if (taken >= 0) return taken;
                 p_.wake.wait_for(lock, std::chrono::duration<double>(kDynamicPoll));
             }
         }
-        void done(int index, Record record, long long) override {
+        // Null with takeover off: no game is ever dropped.
+        const std::atomic<bool>* dropFlag(int index) override {
             std::lock_guard<std::mutex> lock(p_.mutex);
-            p_.gameBack(k_, index, std::move(record), records_);
+            const auto& flags = p_.engines[k_].flags;
+            const auto it = flags.find(index);
+            return it == flags.end() ? nullptr : it->second.get();
+        }
+        void progress(int index, long long evaluations, double seconds) override {
+            std::lock_guard<std::mutex> lock(p_.mutex);
+            p_.progressed(k_, index, evaluations, seconds);
+        }
+        void abandoned(int index) override {
+            std::lock_guard<std::mutex> lock(p_.mutex);
+            p_.letGo(k_, index);
+        }
+        void done(int index, Record record, long long evaluations) override {
+            std::lock_guard<std::mutex> lock(p_.mutex);
+            // Not held but asked: no record. Not asked at all: gameBack refuses it.
+            if (p_.finishedCopy(k_, index, false) == Back::NotRecord) return;
+            p_.gameBack(k_, index, std::move(record), evaluations, records_);
         }
         void stop() override {
             // A worker failed: the phase fails with it.
@@ -1290,6 +1524,8 @@ struct Coordinator::DynamicPhase {
         // keep the default class. CPU engines take the machine's.
         run.qos = hubBackend(run.backend) ? CpuQos::Default : e.machine.cpuQos;
         run.cancel = &stop;
+        if (takeover) run.progressEvery = progressEvery;
+        if (firstOfName(k)) run.evaluationDelay = probeSlowEngine(e.spec.name());
         const double delay = probeDelay(e.spec.name());
         if (delay > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay));
         SliceStats stats;
@@ -1611,6 +1847,11 @@ struct Coordinator::DynamicPhase {
         const std::string pattern = c.runId_ + "/" + base + ".job";
         const ProbeSession hook = probeSessionFailure(e.spec.name());
         const int failAfter = hook.afterGames;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            e.toSend.clear();
+            e.toCheck.clear();
+        }
 
         // What the session's first failure was: the stream's end of file or
         // a failed write (the link may be what failed: the process is given
@@ -1696,6 +1937,14 @@ struct Coordinator::DynamicPhase {
                     char frame;
                     std::string payload;
                     while (frames.next(frame, payload)) {
+                        // The drops decided so far, before this frame: an
+                        // AZSD comes only after its `drop`, sent after this.
+                        std::vector<int> drops;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            drops.swap(e.toCheck);
+                        }
+                        for (int i : drops) check.dropped(i);
                         if (frame == 'H') {
                             const StreamHello h = check.hello(payload);
                             std::lock_guard<std::mutex> lock(mutex);
@@ -1707,7 +1956,16 @@ struct Coordinator::DynamicPhase {
                             streamGame(k, check, payload);
                             ++returned;
                         } else if (frame == 'P') {
-                            check.progress(payload);   // checked; not used yet
+                            // Checked always (it also shows the session is alive); used with takeover on.
+                            const StreamProgress pr = check.progress(payload);
+                            if (!pr.late) {
+                                std::lock_guard<std::mutex> lock(mutex);
+                                progressed(k, pr.index, pr.evaluations, pr.seconds);
+                            }
+                        } else if (frame == 'D') {
+                            const int i = check.droppedAck(payload);
+                            std::lock_guard<std::mutex> lock(mutex);
+                            letGo(k, i);
                         } else if (frame == 'E') {
                             check.end(payload);
                             endSeen = true;
@@ -1735,6 +1993,17 @@ struct Coordinator::DynamicPhase {
             const std::string cannotWrite = "cannot write to selfplay (the connection is gone)";
             std::unique_lock<std::mutex> lock(mutex);
             while (!stop && !failed) {
+                // Drops first: each before any later command, `end` included
+                // (the process reads nothing after `end`).
+                if (!e.toSend.empty()) {
+                    std::string drops;
+                    for (int i : e.toSend) drops += "drop " + std::to_string(i) + "\n";
+                    e.toSend.clear();
+                    lock.unlock();
+                    if (!channel->send(drops)) fail(cannotWrite, FailKind::Link);
+                    lock.lock();
+                    continue;
+                }
                 if (queue->done()) {
                     lock.unlock();
                     if (!channel->send("end\n")) fail(cannotWrite, FailKind::Link);
@@ -1743,11 +2012,16 @@ struct Coordinator::DynamicPhase {
                     break;
                 }
                 std::string commands;
-                if (helloSeen)
+                if (helloSeen) {
                     for (int i; (i = queue->take(static_cast<int>(k), now())) >= 0;) {
-                        handedOut(k);
+                        handedOut(k, i);
                         commands += "play " + std::to_string(i) + "\n";
                     }
+                    if (commands.empty()) {
+                        const int i = tryTakeover(k);
+                        if (i >= 0) commands += "play " + std::to_string(i) + "\n";
+                    }
+                }
                 if (!commands.empty()) {
                     lock.unlock();
                     if (!channel->send(commands)) fail(cannotWrite, FailKind::Link);
@@ -1796,13 +2070,20 @@ struct Coordinator::DynamicPhase {
                 std::lock_guard<std::mutex> lock(mutex);
                 for (int i : queue->held(static_cast<int>(k))) {
                     queue->requeue(static_cast<int>(k), i);
+                    if (takeover) c.pace_.ended(e.board, phaseId, i);
                     ++e.requeued;
                 }
+                sessionGone(k);
                 wake.notify_all();
             }
             cleanupSession(*t, pattern, remoteJob, localJob);
             if (lost) throw ConnectionLost(e.spec.machine + ": " + failure);
             throw SliceError(e.spec.machine + ": " + failure);
+        }
+        {
+            // Its AZSDs came before its end frame: nothing is left but in a bug.
+            std::lock_guard<std::mutex> lock(mutex);
+            sessionGone(k);
         }
         t->remove({remoteJob});
         std::filesystem::remove(localJob);
@@ -1903,6 +2184,11 @@ struct Coordinator::DynamicPhase {
             wake.notify_all();
         }
         for (std::thread& t : threads) t.join();
+        // The board outlives the phase: whatever copy of it is left there (a
+        // failed or cancelled phase's) goes, so that none counts as pending.
+        if (takeover)
+            for (const Engine& e : engines)
+                for (int i = 0; i < games; ++i) c.pace_.ended(e.board, phaseId, i);
 
         // The failure itself, by engine order, rather than the cancellations it caused.
         std::exception_ptr firstCancel;
@@ -1923,6 +2209,16 @@ struct Coordinator::DynamicPhase {
             throw std::logic_error("playDynamic: games left unplayed");
         }
 
+        if (takeover && queue->emptiedAt() >= 0) {
+            int taken = 0;
+            for (size_t k = 0; k < engines.size(); ++k)
+                if (engines[k].active) taken += queue->takenOverBy(static_cast<int>(k));
+            char text[160];
+            std::snprintf(text, sizeof text, "tail %.0f min (no unstarted game from %.0f s; %d games taken over)",
+                          std::max(0.0, lastBack - queue->emptiedAt()) / 60, queue->emptiedAt(), taken);
+            note(text);
+        }
+
         // Who played what.
         std::vector<SliceReport> reports;
         for (size_t k = 0; k < engines.size(); ++k) {
@@ -1941,6 +2237,10 @@ struct Coordinator::DynamicPhase {
             if (e.retired) note += std::string(note.empty() ? "" : "; ") + "retired";
             if (!note.empty() && !e.why.empty()) note += ": " + e.why;
             if (k == listed) note = "fallback: every engine retired";
+            const int took = queue->takenOverBy(static_cast<int>(k)), gave = queue->givenUpBy(static_cast<int>(k));
+            if (took > 0 || gave > 0)
+                note += std::string(note.empty() ? "" : "; ") + "took over " + std::to_string(took) + "; gave up " +
+                        std::to_string(gave);
             e.report.note = note;
             reports.push_back(e.report);
         }
@@ -1958,6 +2258,7 @@ std::vector<GameRecord> Coordinator::playDynamic(int g, const std::string& netwo
     std::snprintf(base, sizeof base, "g%04d", g);
     p.sessionBase = base;
     p.gameFrame = 'G';
+    p.progressEvery = 10LL * sp.mcts.simulations;
 
     // Remote machines: their work goes through this generation's work
     // directory, with one job for every session.
@@ -1990,8 +2291,8 @@ std::vector<GameRecord> Coordinator::playDynamic(int g, const std::string& netwo
     };
     p.streamGame = [&](size_t k, StreamChecker& check, const std::string& payload) {
         StreamGame game = check.game(payload);
-        const long long positions = game.record.positions();
-        p.streamedBack(k, game.index, std::move(game.record), positions, game.evaluations, records);
+        const long long positions = game.late ? 0 : game.record.positions();
+        p.streamedBack(k, game.index, game.late, std::move(game.record), positions, game.evaluations, records);
     };
     std::vector<SliceReport> reports = p.run();
     assignment_.assign(static_cast<size_t>(games), "");
@@ -2124,6 +2425,7 @@ std::vector<MatchResult> Coordinator::playArena(const std::vector<ArenaMatchSpec
         std::snprintf(base, sizeof base, "arena_g%04d_w%d", g, w);
         p.sessionBase = base;
         p.gameFrame = 'A';
+        p.progressEvery = 10LL * cfg.simulations;
         p.workDir = workDir;
         const std::vector<ArenaGameRange> ranges = waveSlice(wave, 0, total);
         if (anyRemote) {
@@ -2138,7 +2440,7 @@ std::vector<MatchResult> Coordinator::playArena(const std::vector<ArenaMatchSpec
         p.streamGame = [&](size_t k, StreamChecker& check, const std::string& payload) {
             StreamArenaGame game = check.arenaGame(payload);
             const long long positions = static_cast<long long>(game.result.moves.size());
-            p.streamedBack(k, game.index, std::move(game.result), positions, game.evaluations, games);
+            p.streamedBack(k, game.index, game.late, std::move(game.result), positions, game.evaluations, games);
         };
         reports = p.run();
         // Each game was kept by wave index once (the queue and each
@@ -2530,7 +2832,8 @@ namespace {
 // stdout two pipes, its stderr appended to the log when it ends.
 class InProcessChannel : public StreamChannel {
 public:
-    InProcessChannel(std::map<std::string, std::string> options, std::string log) : log_(std::move(log)) {
+    InProcessChannel(std::map<std::string, std::string> options, std::string log, double evaluationDelay)
+        : log_(std::move(log)) {
         if (pipe(toChild_) != 0 || pipe(fromChild_) != 0)
             throw std::runtime_error("InProcessChannel: pipe failed");
         auto number = [&](const char* key) {
@@ -2538,9 +2841,9 @@ public:
         };
         const std::string job = options["--job"], backend = options["--backend"];
         const int workers = number("--workers"), batch = number("--inference-batch");
-        thread_ = std::thread([this, job, backend, workers, batch] {
+        thread_ = std::thread([this, job, backend, workers, batch, evaluationDelay] {
             std::ostringstream err;
-            status_ = runStreamJob(job, backend, workers, batch, toChild_[0], fromChild_[1], err);
+            status_ = runStreamJob(job, backend, workers, batch, toChild_[0], fromChild_[1], err, evaluationDelay);
             if (!log_.empty()) {
                 std::ofstream out(log_, std::ios::app | std::ios::binary);
                 out << err.str();
@@ -2616,7 +2919,9 @@ std::unique_ptr<StreamChannel> InProcessTransport::openStream(const std::vector<
             ++i;
         }
     }
-    return std::make_unique<InProcessChannel>(options, log);
+    // distributed_probe::slowEngine: this machine's engine of that backend.
+    const double delay = probeSlowEngine(m_.alias + "/" + options["--backend"]);
+    return std::make_unique<InProcessChannel>(options, log, delay);
 }
 
 std::unique_ptr<Transport> makeTransport(const MachineSettings& machine, const std::string& log) {
@@ -2787,9 +3092,14 @@ void slowProbe(const std::string& engine, double seconds) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     gSlowProbes[engine] = seconds;
 }
+void slowEngine(const std::string& engine, double secondsPerEvaluation) {
+    std::lock_guard<std::mutex> lock(gProbeMutex);
+    gSlowEngines[engine] = secondsPerEvaluation;
+}
 void reset() {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     gFailures.clear();
+    gSlowEngines.clear();
     gReadmitSeconds = -1;
     gSlowProbes.clear();
     gSessionFailures.clear();

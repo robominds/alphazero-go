@@ -609,9 +609,15 @@ bool arenaJobFile(const std::string& jobPath) {
 
 int runStreamJob(const std::string& jobPath, const std::string& backend, int workers, int inferenceBatch,
                  int inFd, int outFd, std::ostream& err) {
+    return runStreamJob(jobPath, backend, workers, inferenceBatch, inFd, outFd, err, 0);
+}
+
+int runStreamJob(const std::string& jobPath, const std::string& backend, int workers, int inferenceBatch,
+                 int inFd, int outFd, std::ostream& err, double evaluationDelay) {
     try {
         EngineRun run;
         run.backend = backend;
+        run.evaluationDelay = evaluationDelay;
         if (arenaJobFile(jobPath)) {
             const slice_files::LoadedArenaJob loaded = slice_files::loadArenaJob(jobPath);
             checkBackendAvailable(backend);
