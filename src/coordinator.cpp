@@ -1706,6 +1706,8 @@ struct Coordinator::DynamicPhase {
                         } else if (frame == gameFrame) {
                             streamGame(k, check, payload);
                             ++returned;
+                        } else if (frame == 'P') {
+                            check.progress(payload);   // checked; not used yet
                         } else if (frame == 'E') {
                             check.end(payload);
                             endSeen = true;

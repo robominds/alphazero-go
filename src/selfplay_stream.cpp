@@ -1,4 +1,5 @@
 #include "azgo/selfplay_stream.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <exception>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <poll.h>
 #include <sstream>
@@ -32,6 +34,8 @@ const char kHello[4] = {'A', 'Z', 'S', 'H'};
 const char kGame[4] = {'A', 'Z', 'S', 'G'};
 const char kArenaGame[4] = {'A', 'Z', 'S', 'A'};
 const char kEnd[4] = {'A', 'Z', 'S', 'E'};
+const char kProgress[4] = {'A', 'Z', 'S', 'P'};
+const char kDropped[4] = {'A', 'Z', 'S', 'D'};
 
 // magic, u32 length, payload, u64 FNV-1a of all of it.
 std::string frame(const char magic[4], const std::string& payload) {
@@ -89,12 +93,26 @@ std::string streamEndFrame(const SliceStats& stats) {
                  }));
 }
 
+std::string streamProgressFrame(int index, long long evaluations, double seconds) {
+    return frame(kProgress, payloadOf([&](BinaryWriter& w) {
+                     w.i32(index);
+                     w.u64(static_cast<uint64_t>(evaluations));
+                     w.f64(seconds);
+                 }));
+}
+
+std::string streamDroppedFrame(int index) {
+    return frame(kDropped, payloadOf([&](BinaryWriter& w) { w.i32(index); }));
+}
+
 bool StreamFrames::next(char& kind, std::string& payload) {
     if (buffer_.size() < 8) return false;
     if (buffer_.compare(0, 4, kHello, 4) == 0) kind = 'H';
     else if (buffer_.compare(0, 4, kGame, 4) == 0) kind = 'G';
     else if (buffer_.compare(0, 4, kArenaGame, 4) == 0) kind = 'A';
     else if (buffer_.compare(0, 4, kEnd, 4) == 0) kind = 'E';
+    else if (buffer_.compare(0, 4, kProgress, 4) == 0) kind = 'P';
+    else if (buffer_.compare(0, 4, kDropped, 4) == 0) kind = 'D';
     else throw SliceError("stream: not a frame (wrong magic)");
     const uint64_t length = slice_files::storedUint(buffer_, 4, 4);
     if (length > kMaxStreamFrame)
@@ -178,23 +196,22 @@ StreamGame StreamChecker::game(const std::string& payload) {
     StreamGame g = readPayload(payload, "game", [&](BinaryReader& r) {
         StreamGame out;
         out.index = r.i32();
-        if (out.index < job_.first || out.index >= job_.first + job_.count)
-            throw SliceError("index " + std::to_string(out.index) + " is outside the job's games [" +
-                             std::to_string(job_.first) + ", " + std::to_string(job_.first + job_.count) +
-                             ")");
-        if (returned_.count(out.index))
+        requireInJob(out.index);
+        out.late = dropped_.count(out.index) > 0;
+        if (!out.late && returned_.count(out.index))
             throw SliceError("game " + std::to_string(out.index) + " returned twice");
         out.record = slice_files::readSliceRecord(r, "game " + std::to_string(out.index));
         out.seconds = r.f64();
         out.evaluations = static_cast<long long>(r.u64());
         return out;
     });
+    if (g.late) return g;
     try {
         verifySelfPlayRecord(job_, g.record, g.index);
     } catch (const SliceError& e) {
         throw SliceError(std::string("stream game: ") + e.what());
     }
-    returned_.insert(g.index);
+    returned_[g.index] = g.record.positions();
     positions_ += g.record.positions();
     return g;
 }
@@ -205,10 +222,9 @@ StreamArenaGame StreamChecker::arenaGame(const std::string& payload) {
     StreamArenaGame g = readPayload(payload, "arena game", [&](BinaryReader& r) {
         StreamArenaGame out;
         out.index = r.i32();
-        if (out.index < 0 || out.index >= arenaJob_.games())
-            throw SliceError("index " + std::to_string(out.index) + " is outside the job's games [0, " +
-                             std::to_string(arenaJob_.games()) + ")");
-        if (returned_.count(out.index))
+        requireInJob(out.index);
+        out.late = dropped_.count(out.index) > 0;
+        if (!out.late && returned_.count(out.index))
             throw SliceError("game " + std::to_string(out.index) + " returned twice");
         const uint32_t n = r.u32();
         if (n > static_cast<uint32_t>(arenaJob_.cfg.maxMoves))
@@ -221,6 +237,7 @@ StreamArenaGame StreamChecker::arenaGame(const std::string& payload) {
         out.evaluations = static_cast<long long>(r.u64());
         return out;
     });
+    if (g.late) return g;
     // The index falls in a range by cumulative counts; its game there is the
     // match's game j (A is Black when j is even).
     int j = g.index, k = 0;
@@ -232,7 +249,7 @@ StreamArenaGame StreamChecker::arenaGame(const std::string& payload) {
     } catch (const SliceError& e) {
         throw SliceError(std::string("stream arena game: ") + e.what());
     }
-    returned_.insert(g.index);
+    returned_[g.index] = static_cast<long long>(g.result.moves.size());
     positions_ += static_cast<long long>(g.result.moves.size());
     return g;
 }
@@ -252,14 +269,71 @@ SliceStats StreamChecker::end(const std::string& payload) {
     return stats;
 }
 
+void StreamChecker::requireInJob(int index) const {
+    const int first = arena_ ? 0 : job_.first;
+    const int end = arena_ ? arenaJob_.games() : job_.first + job_.count;
+    if (index < first || index >= end)
+        throw SliceError("index " + std::to_string(index) + " is outside the job's games [" +
+                         std::to_string(first) + ", " + std::to_string(end) + ")");
+}
+
+StreamProgress StreamChecker::progress(const std::string& payload) {
+    if (!helloSeen_) throw SliceError("stream: progress before the hello");
+    StreamProgress p = readPayload(payload, "progress", [&](BinaryReader& r) {
+        StreamProgress out;
+        out.index = r.i32();
+        requireInJob(out.index);
+        out.late = dropped_.count(out.index) > 0;
+        if (!out.late && returned_.count(out.index))
+            throw SliceError("game " + std::to_string(out.index) + " was already returned");
+        out.evaluations = static_cast<long long>(r.u64());
+        out.seconds = r.f64();
+        return out;
+    });
+    return p;
+}
+
+int StreamChecker::droppedAck(const std::string& payload) {
+    if (!helloSeen_) throw SliceError("stream: a dropped game before the hello");
+    const int index = readPayload(payload, "dropped", [&](BinaryReader& r) {
+        const int i = r.i32();
+        if (!dropped_.count(i))
+            throw SliceError("game " + std::to_string(i) + " was not dropped (or was acknowledged already)");
+        return i;
+    });
+    dropped_.erase(index);
+    return index;
+}
+
+void StreamChecker::dropped(int index) {
+    requireInJob(index);
+    if (dropped_.count(index))
+        throw SliceError("stream: game " + std::to_string(index) + " dropped twice before its acknowledgement");
+    const auto it = returned_.find(index);
+    if (it != returned_.end()) {
+        positions_ -= it->second;
+        returned_.erase(it);
+    }
+    dropped_.insert(index);
+}
+
 // ---- the selfplay app's side --------------------------------------------------
 
 namespace {
 
 // The games the commands on inFd ask for, as a GameSource or an
 // ArenaGameSource (`Source`) hands them to the queue: indices [first, first
-// + count), each asked for once. A finished game is written to outFd as a
-// frame by the subclass's done(), through finished() and write().
+// + count), each asked for once (again only after a drop's AZSD). A
+// finished game is written to outFd as a frame by the subclass's done(),
+// through finish(); progress() writes a progress frame. Each frame is
+// written whole under writeMutex_. Lock order: writeMutex_, then mutex_;
+// mutex_ is never held across a write.
+//
+// `drop i`: a game still queued leaves the queue and a finished one is
+// forgotten (its positions leave the end frame), both answered with AZSD
+// at once; a running game's flag is set, and its AZSD is written when its
+// worker lets it go (abandoned(), or finish() if it ended meanwhile). The
+// index leaves given_ just before its AZSD is written.
 template <class Source>
 class CommandSource : public Source {
 public:
@@ -297,27 +371,40 @@ public:
         if (broken_ || stopped_ || ready_.empty()) return -1;
         const int index = ready_.front();
         ready_.pop_front();
-        started_[index] = std::chrono::steady_clock::now();
+        Running& r = running_[index];
+        r.start = std::chrono::steady_clock::now();
+        r.drop = std::make_unique<std::atomic<bool>>(false);
         return index;
+    }
+
+    // The flag lives in running_ until finish() or abandoned() for the game.
+    const std::atomic<bool>* dropFlag(int index) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = running_.find(index);
+        return it == running_.end() ? nullptr : it->second.drop.get();
+    }
+
+    void progress(int index, long long evaluations, double seconds) override {
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        writeLocked(streamProgressFrame(index, evaluations, seconds));
+    }
+
+    // The worker let a dropped game go: its AZSD.
+    void abandoned(int index) override {
+        std::lock_guard<std::mutex> write(writeMutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_.erase(index);
+            dropping_.erase(index);
+            given_.erase(index);
+        }
+        writeLocked(streamDroppedFrame(index));
     }
 
     void stop() override {
         std::lock_guard<std::mutex> lock(mutex_);
         stopped_ = true;
         wake_.notify_all();
-    }
-
-    // The seconds since next() gave out `index`.
-    double finished(int index) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const double seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started_[index]).count();
-        started_.erase(index);
-        return seconds;
-    }
-    void write(const std::string& bytes) {
-        std::lock_guard<std::mutex> lock(writeMutex_);
-        if (!writeAll(out_, bytes)) throw SliceError("cannot write a game to stdout (the coordinator is gone)");
     }
 
     void quit() { quit_ = true; }
@@ -327,8 +414,51 @@ public:
         why = why_;
         return broken_;
     }
+    // The positions of games played to the end and then dropped: the
+    // engine's statistics count them, the end frame must not.
+    long long droppedPositions() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return droppedPositions_;
+    }
+
+protected:
+    // Game `index` ended with `positions` positions: its frame, which
+    // makeFrame builds from the seconds since next() gave it out; or, if
+    // it was dropped while it ran, its AZSD instead.
+    template <class MakeFrame>
+    void finish(int index, long long positions, MakeFrame makeFrame) {
+        std::lock_guard<std::mutex> write(writeMutex_);
+        double seconds = 0;
+        bool dropped = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = running_.find(index);
+            if (it != running_.end()) {
+                seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second.start).count();
+                running_.erase(it);
+            }
+            dropped = dropping_.erase(index) > 0;
+            if (dropped) {
+                given_.erase(index);
+                droppedPositions_ += positions;
+            } else {
+                written_[index] = positions;
+            }
+        }
+        writeLocked(dropped ? streamDroppedFrame(index) : makeFrame(seconds));
+    }
 
 private:
+    struct Running {
+        std::chrono::steady_clock::time_point start;
+        std::unique_ptr<std::atomic<bool>> drop;
+    };
+
+    // Writes a whole frame; the caller holds writeMutex_.
+    void writeLocked(const std::string& bytes) {
+        if (!writeAll(out_, bytes)) throw SliceError("cannot write a frame to stdout (the coordinator is gone)");
+    }
+
     // One command line; false when reading should end.
     bool command(const std::string& line) {
         if (line == "end") {
@@ -339,10 +469,13 @@ private:
         }
         int index = -1;
         char extra = 0;
-        if (std::sscanf(line.c_str(), "play %d%c", &index, &extra) != 1 || line.rfind("play ", 0) != 0) {
+        const bool play = line.rfind("play ", 0) == 0, drop = line.rfind("drop ", 0) == 0;
+        if ((!play && !drop) ||
+            std::sscanf(line.c_str(), play ? "play %d%c" : "drop %d%c", &index, &extra) != 1) {
             fail("a bad command: '" + line + "'");
             return false;
         }
+        if (drop) return dropGame(index);
         std::lock_guard<std::mutex> lock(mutex_);
         if (index < first_ || index >= first_ + count_ || given_.count(index)) {
             failLocked("game " + std::to_string(index) + " is outside the job or was asked for twice");
@@ -351,6 +484,46 @@ private:
         given_.insert(index);
         ready_.push_back(index);
         wake_.notify_all();
+        return true;
+    }
+
+    // `drop <index>`; false (failed) for an index not asked for or already
+    // being dropped, or when the AZSD cannot be written.
+    bool dropGame(int index) {
+        std::lock_guard<std::mutex> write(writeMutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!given_.count(index)) {
+                failLocked("drop of game " + std::to_string(index) + ", which was not asked for");
+                return false;
+            }
+            if (dropping_.count(index)) {
+                failLocked("game " + std::to_string(index) + " dropped twice");
+                return false;
+            }
+            const auto queued = std::find(ready_.begin(), ready_.end(), index);
+            const auto running = running_.find(index);
+            if (queued != ready_.end()) {
+                ready_.erase(queued);
+            } else if (running != running_.end()) {
+                running->second.drop->store(true);
+                dropping_.insert(index);
+                return true;   // its AZSD comes from its worker
+            } else {
+                const auto w = written_.find(index);
+                if (w != written_.end()) {
+                    droppedPositions_ += w->second;
+                    written_.erase(w);
+                }
+            }
+            given_.erase(index);
+        }
+        try {
+            writeLocked(streamDroppedFrame(index));
+        } catch (const SliceError& e) {
+            fail(e.what());
+            return false;
+        }
         return true;
     }
     void fail(const std::string& why) {
@@ -368,8 +541,11 @@ private:
     std::mutex mutex_, writeMutex_;
     std::condition_variable wake_;
     std::deque<int> ready_;
-    std::set<int> given_;
-    std::map<int, std::chrono::steady_clock::time_point> started_;
+    std::set<int> given_;                      // asked for, not dropped since
+    std::map<int, Running> running_;           // given out by next(), not finished
+    std::set<int> dropping_;                   // running, dropped, no AZSD yet
+    std::map<int, long long> written_;         // finished: its positions
+    long long droppedPositions_ = 0;
     bool ended_ = false, broken_ = false, stopped_ = false;
     std::string why_;
     std::atomic<bool> quit_{false}, abort_{false};
@@ -380,7 +556,8 @@ public:
     SelfPlayCommands(const SelfPlayJob& job, int inFd, int outFd)
         : CommandSource(job.first, job.count, inFd, outFd) {}
     void done(int index, GameRecord record, long long evaluations) override {
-        write(streamGameFrame(index, record, finished(index), evaluations));
+        finish(index, record.positions(),
+               [&](double seconds) { return streamGameFrame(index, record, seconds, evaluations); });
     }
 };
 
@@ -388,14 +565,16 @@ class ArenaCommands : public CommandSource<ArenaGameSource> {
 public:
     ArenaCommands(const ArenaJob& job, int inFd, int outFd) : CommandSource(0, job.games(), inFd, outFd) {}
     void done(int index, ArenaGameResult result, long long evaluations) override {
-        write(streamArenaGameFrame(index, result, finished(index), evaluations));
+        finish(index, static_cast<long long>(result.moves.size()),
+               [&](double seconds) { return streamArenaGameFrame(index, result, seconds, evaluations); });
     }
 };
 
 // The part of a stream both kinds share: the hello, the command reader
-// beside `play` (the queue over the source on `run`), the end frame. A
-// broken command stream wins over the engine's own error, as the queue
-// stops for it.
+// beside `play` (the queue over the source on `run`), the end frame
+// (without the positions of games dropped after they ended). A broken
+// command stream wins over the engine's own error, as the queue stops for
+// it.
 template <class Commands, class Play>
 void serveStream(const StreamHello& hello, Commands& source, EngineRun run, int outFd, Play play) {
     if (!writeAll(outFd, streamHelloFrame(hello)))
@@ -414,6 +593,7 @@ void serveStream(const StreamHello& hello, Commands& source, EngineRun run, int 
     std::string why;
     if (source.broken(why)) throw SliceError(why);
     if (error) std::rethrow_exception(error);
+    stats.positions -= source.droppedPositions();
     if (!writeAll(outFd, streamEndFrame(stats)))
         throw SliceError("cannot write to stdout (the coordinator is gone)");
 }
@@ -442,6 +622,7 @@ int runStreamJob(const std::string& jobPath, const std::string& backend, int wor
             ArenaCommands source(job, inFd, outFd);
             run.workers = sliceWorkers(backend, workers, std::max(1, job.games()), resolveWorkers(0));
             run.inferenceBatch = inferenceBatch > 0 ? inferenceBatch : job.inferenceBatch;
+            run.progressEvery = 10LL * job.cfg.simulations;
             serveStream(hello, source, run, outFd, [&](const EngineRun& r, SliceStats& stats) {
                 // playArenaQueue refuses what playMatch refuses, as runArenaJob reports it.
                 try {
@@ -459,6 +640,7 @@ int runStreamJob(const std::string& jobPath, const std::string& backend, int wor
         SelfPlayCommands source(job, inFd, outFd);
         run.workers = sliceWorkers(backend, workers, std::max(1, job.count), resolveWorkers(0));
         run.inferenceBatch = inferenceBatch > 0 ? inferenceBatch : job.inferenceBatch;
+        run.progressEvery = 10LL * job.sp.mcts.simulations;
         serveStream(hello, source, run, outFd, [&](const EngineRun& r, SliceStats& stats) {
             playSelfPlayQueue(*loaded.net, job.sp, job.seed, job.generation, r, source, &stats);
         });

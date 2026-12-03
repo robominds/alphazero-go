@@ -3,6 +3,7 @@
 // them, and the process's side played in this process on pipes: commands
 // in, a game per frame out, each game the one playSelfPlayGames (or, for an
 // arena job, playArenaGames) gives; end of file or a bad command stops it.
+// Progress frames, and `drop` with its acknowledgement, the same way.
 //
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -52,19 +54,29 @@ static NetConfig streamNet() {
     return c;
 }
 
+// A larger network whose evaluations take long enough (a game of 100
+// simulations about 1 s on naive) that a command answered at a game's
+// first progress report lands while the game still runs.
+static NetConfig slowStreamNet() {
+    NetConfig c = streamNet();
+    c.blocks = 3;
+    c.filters = 64;
+    return c;
+}
+
 // A stream job for games [0, 8) of generation 2, resignation on with a
 // threshold the tiny network crosses, in its own directory with its network.
 struct StreamWork {
     std::filesystem::path dir;
     std::string jobPath, jobBytes;
     SelfPlayJob job;
-    explicit StreamWork(const std::string& name, int simulations = 8)
+    explicit StreamWork(const std::string& name, int simulations = 8, const NetConfig& netConfig = streamNet())
         : dir(std::filesystem::temp_directory_path() /
               ("azgo_test_stream_" + std::to_string(getpid()) + "_" + name)) {
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
         const std::string netPath = (dir / "net_test.azn").string();
-        Network net(streamNet(), 33);
+        Network net(netConfig, 33);
         saveNetwork(net, netPath);
         job.seed = 11;
         job.generation = 2;
@@ -88,6 +100,16 @@ struct StreamWork {
         std::ofstream(jobPath, std::ios::binary) << jobBytes;
     }
     Network net() const { return loadNetwork((dir / "net_test.azn").string()); }
+    // Writes the job again after a change to it.
+    void rewrite() {
+        jobBytes = serializeJob(job);
+        std::ofstream(jobPath, std::ios::binary | std::ios::trunc) << jobBytes;
+    }
+    // Games to the end (no resignation): long enough for progress reports.
+    void noResignation() {
+        job.sp.resignation = false;
+        rewrite();
+    }
     ~StreamWork() {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
@@ -241,6 +263,9 @@ struct InProcessStream {
     std::atomic<int> status{-100};
     std::ostringstream err;
     StreamFrames frames;
+    // frame() passes progress frames over (counting them) unless this is false.
+    bool skipProgress = true;
+    int progressSkipped = 0;
     InProcessStream(const std::string& jobPath, int workers) {
         assert(pipe(toChild) == 0 && pipe(fromChild) == 0);
         thread = std::thread([this, jobPath, workers] {
@@ -257,7 +282,13 @@ struct InProcessStream {
     // The next frame, or false at end of file.
     bool frame(char& kind, std::string& payload) {
         for (;;) {
-            if (frames.next(kind, payload)) return true;
+            if (frames.next(kind, payload)) {
+                if (kind == 'P' && skipProgress) {
+                    ++progressSkipped;
+                    continue;
+                }
+                return true;
+            }
             char buf[4096];
             const ssize_t got = read(fromChild[0], buf, sizeof buf);
             if (got <= 0) return false;
@@ -435,7 +466,13 @@ static void test_transports_stream() {
         StreamChecker check(work.jobBytes, buildId());
         auto frame = [&](char& kind, std::string& payload) {
             for (;;) {
-                if (frames.next(kind, payload)) return true;
+                if (frames.next(kind, payload)) {
+                    if (kind == 'P') {
+                        check.progress(payload);
+                        continue;
+                    }
+                    return true;
+                }
                 char buf[4096];
                 const long n = c->receive(buf, sizeof buf, 30.0);
                 assert(n != -1);
@@ -724,7 +761,13 @@ static void test_run_arena_stream_child() {
     StreamChecker check(work.jobBytes, buildId());
     auto frame = [&](char& kind, std::string& payload) {
         for (;;) {
-            if (frames.next(kind, payload)) return true;
+            if (frames.next(kind, payload)) {
+                if (kind == 'P') {
+                    check.progress(payload);
+                    continue;
+                }
+                return true;
+            }
             char buf[4096];
             const long n = c->receive(buf, sizeof buf, 30.0);
             assert(n != -1);
@@ -751,6 +794,344 @@ static void test_run_arena_stream_child() {
     for (const auto& [i, r] : got) assert(sameArenaGame(r, whole[static_cast<size_t>(i)]));
 }
 
+// ---- progress and drops ------------------------------------------------------------
+
+static std::string payloadOfFrame(const std::string& frame) { return frame.substr(8, frame.size() - 16); }
+
+// A running game reports its progress (each report a new multiple of 10 x
+// simulations evaluations) before its game frame; the frames round trip.
+static void test_progress_frames() {
+    {
+        const std::string p = streamProgressFrame(3, 160, 1.25), d = streamDroppedFrame(5);
+        assert(p.compare(0, 4, "AZSP") == 0 && d.compare(0, 4, "AZSD") == 0);
+        StreamFrames frames;
+        const std::string both = p + d;
+        for (char c : both) frames.feed(&c, 1);
+        char kind;
+        std::string payload;
+        assert(frames.next(kind, payload) && kind == 'P');
+        assert(frames.next(kind, payload) && kind == 'D' && !frames.next(kind, payload));
+    }
+    StreamWork work("progress");
+    work.noResignation();
+    const long long every = 10 * work.job.sp.mcts.simulations;
+    const GameRecord whole = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 6, 1,
+                                               EngineRun{"naive", 1})[0];
+    InProcessStream s(work.jobPath, 1);
+    s.skipProgress = false;
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 6\n"));
+    long long last = 0;
+    int reports = 0;
+    for (;;) {
+        assert(s.frame(kind, payload));
+        if (kind == 'P') {
+            const StreamProgress p = check.progress(payload);
+            assert(p.index == 6 && !p.late && p.seconds >= 0);
+            assert(p.evaluations > last && p.evaluations / every > last / every);
+            last = p.evaluations;
+            ++reports;
+            continue;
+        }
+        assert(kind == 'G');
+        const StreamGame g = check.game(payload);
+        assert(g.index == 6 && !g.late && g.evaluations >= last && sameRecord(g.record, whole));
+        break;
+    }
+    assert(reports >= 2);   // game 6 is 31 plies to the end
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    check.end(payload);
+    assert(s.join() == 0);
+}
+
+// An arena stream reports progress too, each game's before its frame.
+static void test_arena_progress_frames() {
+    ArenaStreamWork work("progress");
+    InProcessStream s(work.jobPath, 1);
+    s.skipProgress = false;
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 0\nplay 5\n"));
+    std::set<int> done;
+    int reports = 0;
+    while (done.size() < 2) {
+        assert(s.frame(kind, payload));
+        if (kind == 'P') {
+            const StreamProgress p = check.progress(payload);
+            assert((p.index == 0 || p.index == 5) && !done.count(p.index));
+            ++reports;
+            continue;
+        }
+        assert(kind == 'A');
+        done.insert(check.arenaGame(payload).index);
+    }
+    assert(reports >= 1);
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    check.end(payload);
+    assert(s.join() == 0);
+}
+
+// `drop` of a running game: it is abandoned (no game frame), the process
+// answers AZSD, and the end frame leaves the game out.
+static void test_drop_running_game() {
+    StreamWork work("drop_running", 100, slowStreamNet());
+    work.noResignation();
+    const GameRecord one = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 1, 1,
+                                             EngineRun{"naive", 1})[0];
+    InProcessStream s(work.jobPath, 2);
+    s.skipProgress = false;
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 0\nplay 1\n"));
+    bool dropSent = false, acknowledged = false, oneBack = false;
+    while (!acknowledged || !oneBack) {
+        assert(s.frame(kind, payload));
+        if (kind == 'P') {
+            const StreamProgress p = check.progress(payload);
+            if (p.index == 0 && !dropSent) {
+                assert(!p.late);
+                assert(s.send("drop 0\n"));
+                check.dropped(0);
+                dropSent = true;
+            } else if (p.index == 0) {
+                assert(p.late && !acknowledged);
+            }
+        } else if (kind == 'D') {
+            assert(dropSent && check.droppedAck(payload) == 0);
+            acknowledged = true;
+        } else {
+            assert(kind == 'G');
+            const StreamGame g = check.game(payload);
+            assert(g.index == 1 && !g.late && sameRecord(g.record, one));   // never game 0
+            oneBack = true;
+        }
+    }
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    const SliceStats stats = check.end(payload);
+    assert(stats.positions == one.positions());
+    assert(!s.frame(kind, payload));
+    assert(s.join() == 0);
+}
+
+// `drop` of a game whose frame was already written still answers AZSD; the
+// game's positions leave the end frame and the checker's count alike, and
+// the index may be played again.
+static void test_drop_finished_game() {
+    StreamWork work("drop_finished");
+    const GameRecord two = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 2, 1,
+                                             EngineRun{"naive", 1})[0];
+    InProcessStream s(work.jobPath, 1);
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 2\n"));
+    assert(s.frame(kind, payload) && kind == 'G');
+    assert(!check.game(payload).late);
+    assert(s.send("drop 2\n"));
+    check.dropped(2);
+    assert(s.frame(kind, payload) && kind == 'D' && check.droppedAck(payload) == 2);
+    assert(s.send("play 2\n"));
+    assert(s.frame(kind, payload) && kind == 'G');
+    const StreamGame again = check.game(payload);
+    assert(again.index == 2 && !again.late && sameRecord(again.record, two));
+    assert(s.send("drop 2\n"));
+    check.dropped(2);
+    assert(s.frame(kind, payload) && kind == 'D' && check.droppedAck(payload) == 2);
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    assert(check.end(payload).positions == 0);
+    assert(s.join() == 0);
+}
+
+// An arena stream answers `drop` of a game already written the same way:
+// AZSD, and its plies leave the end frame.
+static void test_arena_drop_finished_game() {
+    ArenaStreamWork work("drop_finished");
+    InProcessStream s(work.jobPath, 1);
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 0\nplay 3\n"));
+    std::map<int, size_t> plies;
+    while (plies.size() < 2) {
+        assert(s.frame(kind, payload) && kind == 'A');
+        const StreamArenaGame g = check.arenaGame(payload);
+        plies[g.index] = g.result.moves.size();
+    }
+    assert(s.send("drop 0\n"));
+    check.dropped(0);
+    assert(s.frame(kind, payload) && kind == 'D' && check.droppedAck(payload) == 0);
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    assert(check.end(payload).positions == static_cast<long long>(plies[3]));
+    assert(s.join() == 0);
+}
+
+// `drop` of a game not yet started removes it at once; `play` of it again
+// after its AZSD plays it as a fresh game.
+static void test_drop_then_play_again() {
+    StreamWork work("drop_replay", 100, slowStreamNet());
+    work.noResignation();
+    const GameRecord one = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 1, 1,
+                                             EngineRun{"naive", 1})[0];
+    InProcessStream s(work.jobPath, 1);
+    s.skipProgress = false;
+    StreamChecker check(work.jobBytes, buildId());
+    char kind;
+    std::string payload;
+    assert(s.frame(kind, payload) && kind == 'H');
+    check.hello(payload);
+    assert(s.send("play 0\n"));
+    // The one worker is busy with game 0: game 1 waits, and is dropped there.
+    assert(s.frame(kind, payload) && kind == 'P' && check.progress(payload).index == 0);
+    assert(s.send("play 1\ndrop 1\n"));
+    check.dropped(1);
+    for (;;) {
+        assert(s.frame(kind, payload));
+        if (kind == 'D') break;
+        assert(kind == 'P' && check.progress(payload).index == 0);
+    }
+    assert(check.droppedAck(payload) == 1);
+    // Game 0 is dropped too, while it runs: its late progress is flagged.
+    assert(s.send("drop 0\n"));
+    check.dropped(0);
+    for (;;) {
+        assert(s.frame(kind, payload));
+        if (kind == 'D') break;
+        assert(kind == 'P');
+        const StreamProgress p = check.progress(payload);
+        assert(p.index == 0 && p.late);
+    }
+    assert(check.droppedAck(payload) == 0);
+    assert(s.send("play 1\n"));
+    for (;;) {
+        assert(s.frame(kind, payload));
+        if (kind == 'G') break;
+        assert(kind == 'P');
+        const StreamProgress p = check.progress(payload);
+        assert(p.index == 1 && !p.late);
+    }
+    const StreamGame g = check.game(payload);
+    assert(g.index == 1 && !g.late && sameRecord(g.record, one));
+    assert(s.send("end\n"));
+    assert(s.frame(kind, payload) && kind == 'E');
+    assert(check.end(payload).positions == one.positions());
+    assert(s.join() == 0);
+}
+
+// A drop of an index never asked for, a second drop before its AZSD, or a
+// malformed drop stops the process as a bad command does.
+static void test_drop_refusals() {
+    StreamWork work("drop_refusals", 400);
+    for (const std::string& bad : {std::string("drop 3\n"), std::string("play 2\ndrop 2\ndrop 2\n"),
+                                   std::string("drop 1x\n"), std::string("drop\n")}) {
+        InProcessStream s(work.jobPath, 2);
+        assert(s.send(bad));
+        assert(s.join() == 1);
+        assert(contains(s.err.str(), "selfplay: "));
+    }
+}
+
+// The checker's side of a drop: frames for a dropped index before its
+// AZSD come back late (unchecked, uncounted, never refused); the AZSD
+// clears the mark; a game returned and then dropped stops counting.
+static void test_drop_late_frame() {
+    StreamWork work("late");
+    const std::vector<GameRecord> games =
+        playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 0, 2, EngineRun{"naive", 1});
+    const std::string hello = payloadOfFrame(streamHelloFrame({fnv1a64(work.jobBytes), buildId(), "naive; test cpu"}));
+    const std::string game0 = payloadOfFrame(streamGameFrame(0, games[0], 0, 1));
+    const std::string game1 = payloadOfFrame(streamGameFrame(1, games[1], 0, 1));
+    StreamChecker c(work.jobBytes, buildId());
+    assert(contains(sliceError([&] { c.droppedAck(payloadOfFrame(streamDroppedFrame(0))); }), "before the hello"));
+    c.hello(hello);
+    c.dropped(0);
+    assert(contains(sliceError([&] { c.dropped(0); }), "dropped twice"));
+    assert(contains(sliceError([&] { c.dropped(8); }), "outside"));
+    StreamGame g = c.game(game0);
+    assert(g.index == 0 && g.late);
+    // A late frame is not checked: even a record that does not replay.
+    GameRecord bad = games[0];
+    bad.moves[0] = (bad.moves[0] + 1) % 25;
+    assert(c.game(payloadOfFrame(streamGameFrame(0, bad, 0, 1))).late);
+    assert(c.progress(payloadOfFrame(streamProgressFrame(0, 80, 0.5))).late);
+    assert(c.droppedAck(payloadOfFrame(streamDroppedFrame(0))) == 0);
+    assert(contains(sliceError([&] { c.droppedAck(payloadOfFrame(streamDroppedFrame(0))); }), "not dropped"));
+    assert(contains(sliceError([&] { c.droppedAck(payloadOfFrame(streamDroppedFrame(1))); }), "not dropped"));
+    // After the AZSD, game 0 is an ordinary game again.
+    g = c.game(game0);
+    assert(g.index == 0 && !g.late);
+    // Game 1 returned, then dropped: forgotten, positions and all.
+    assert(!c.game(game1).late);
+    c.dropped(1);
+    assert(contains(sliceError([&] { c.droppedAck(payloadOfFrame(streamDroppedFrame(1)) + "x"); }),
+                    "trailing bytes"));
+    assert(c.droppedAck(payloadOfFrame(streamDroppedFrame(1))) == 1);
+    SliceStats stats;
+    stats.positions = games[0].positions() + games[1].positions();
+    assert(contains(sliceError([&] { c.end(payloadOfFrame(streamEndFrame(stats))); }), "positions"));
+    stats.positions = games[0].positions();
+    c.end(payloadOfFrame(streamEndFrame(stats)));
+
+    // An arena checker the same way.
+    ArenaStreamWork arena("late");
+    const std::vector<ArenaGameResult> results =
+        playArenaGames(arena.ranges(), arena.job.cfg, EngineRun{"naive", 1, 64});
+    StreamChecker a(arena.jobBytes, buildId());
+    a.hello(payloadOfFrame(streamHelloFrame({fnv1a64(arena.jobBytes), buildId(), "naive; test cpu"})));
+    const std::string arena2 = payloadOfFrame(streamArenaGameFrame(2, results[2], 0, 1));
+    assert(!a.arenaGame(arena2).late);
+    a.dropped(2);
+    assert(a.arenaGame(arena2).late);
+    assert(a.droppedAck(payloadOfFrame(streamDroppedFrame(2))) == 2);
+    stats.positions = 0;
+    a.end(payloadOfFrame(streamEndFrame(stats)));
+}
+
+// Progress before the hello, for an index outside the job, for a game
+// already returned, or with trailing bytes is refused.
+static void test_checker_refuses_progress() {
+    StreamWork work("progress_refusals");
+    const GameRecord game0 = playSelfPlayGames(work.net(), work.job.sp, work.job.seed, work.job.generation, 0, 1,
+                                               EngineRun{"naive", 1})[0];
+    const std::string hello = payloadOfFrame(streamHelloFrame({fnv1a64(work.jobBytes), buildId(), "naive; test cpu"}));
+    auto progress = [](int i) { return payloadOfFrame(streamProgressFrame(i, 80, 1.5)); };
+    StreamChecker c(work.jobBytes, buildId());
+    assert(contains(sliceError([&] { c.progress(progress(0)); }), "before the hello"));
+    c.hello(hello);
+    assert(contains(sliceError([&] { c.progress(progress(8)); }), "outside"));
+    assert(contains(sliceError([&] { c.progress(progress(-1)); }), "outside"));
+    assert(contains(sliceError([&] { c.progress(progress(3) + "x"); }), "trailing bytes"));
+    const StreamProgress p = c.progress(progress(3));
+    assert(p.index == 3 && p.evaluations == 80 && p.seconds == 1.5 && !p.late);
+    c.game(payloadOfFrame(streamGameFrame(0, game0, 0, 1)));
+    assert(contains(sliceError([&] { c.progress(progress(0)); }), "returned"));
+
+    ArenaStreamWork arena("progress_refusals");
+    StreamChecker a(arena.jobBytes, buildId());
+    assert(contains(sliceError([&] { a.progress(progress(0)); }), "before the hello"));
+    a.hello(payloadOfFrame(streamHelloFrame({fnv1a64(arena.jobBytes), buildId(), "naive; test cpu"})));
+    assert(contains(sliceError([&] { a.progress(progress(8)); }), "outside"));
+    assert(a.progress(progress(7)).index == 7);
+}
+
 int main() {
     test_frames_round_trip();
     test_frame_refusals();
@@ -764,6 +1145,15 @@ int main() {
     test_arena_checker_refusals();
     test_run_arena_stream_in_process();
     test_run_arena_stream_child();
+    test_progress_frames();
+    test_arena_progress_frames();
+    test_drop_running_game();
+    test_drop_finished_game();
+    test_drop_then_play_again();
+    test_arena_drop_finished_game();
+    test_drop_refusals();
+    test_drop_late_frame();
+    test_checker_refuses_progress();
     std::printf("test_selfplay_stream: OK\n");
     return 0;
 }
