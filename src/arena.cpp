@@ -204,27 +204,32 @@ void checkMatch(const ArenaPlayer& a, const ArenaPlayer& b, const ArenaConfig& c
 }
 
 // What a queue worker's network seats evaluate through: refuses to evaluate
-// once the call's cancel flag or its stop flag is raised, and otherwise
-// passes through unchanged, counting the positions of the game.
+// once the call's cancel flag or its stop flag is raised (GameDropped once
+// the game's drop flag is), and otherwise passes through unchanged,
+// counting the positions of the game (both seats share the count and the
+// watch).
 class QueueEvaluator : public Evaluator {
 public:
     QueueEvaluator(Evaluator& inner, const std::atomic<bool>* cancel, const std::atomic<bool>& stop,
-                   long long& count)
-        : inner_(inner), cancel_(cancel), stop_(stop), count_(count) {}
+                   long long& count, GameWatch& watch)
+        : inner_(inner), cancel_(cancel), stop_(stop), count_(count), watch_(watch) {}
     int boardSize() const override { return inner_.boardSize(); }
     int history() const override { return inner_.history(); }
     int maxBatch() const override { return inner_.maxBatch(); }
     void evaluate(const float* input, int B, float* logits, float* values) override {
         if ((cancel_ && cancel_->load(std::memory_order_relaxed)) || stop_.load(std::memory_order_relaxed))
             throw SliceCancelled();
+        if (watch_.dropped()) throw GameDropped();
         inner_.evaluate(input, B, logits, values);
         count_ += B;
+        watch_.advance(count_);
     }
 private:
     Evaluator& inner_;
     const std::atomic<bool>* cancel_;
     const std::atomic<bool>& stop_;
     long long& count_;
+    GameWatch& watch_;
 };
 
 // What a set of ranges needs before any game: every network of the set
@@ -428,14 +433,28 @@ void playArenaQueue(const std::vector<ArenaGameRange>& wave, const ArenaConfig& 
                         std::upper_bound(ends.begin(), ends.end(), static_cast<long long>(index)) - ends.begin());
                     const int game = index - static_cast<int>(ends[r] - wave[r].count);
                     long long count = 0;
+                    GameWatch watch;
+                    watch.begin(source.dropFlag(index), run.progressEvery,
+                                [&source, index](long long n, double s) { source.progress(index, n, s); });
                     Seat seats[2];
                     for (int p = 0; p < 2; ++p)
                         fillSeat(seats[p], plan, r, p, evaluators, w,
                                  [&](Evaluator& shared) -> std::unique_ptr<Evaluator> {
-                                     return std::make_unique<QueueEvaluator>(shared, run.cancel, stop, count);
+                                     return std::make_unique<QueueEvaluator>(shared, run.cancel, stop, count, watch);
                                  });
-                    ArenaGameResult result =
-                        playArenaGame(seats[0], seats[1], cfg, shape.boardSize, wave[r].seed, game);
+                    ArenaGameResult result;
+                    bool dropped = false;
+                    try {
+                        result = playArenaGame(seats[0], seats[1], cfg, shape.boardSize, wave[r].seed, game);
+                        dropped = watch.dropped();
+                    } catch (const GameDropped&) {
+                        dropped = true;
+                    }
+                    watch.end();
+                    if (dropped) {
+                        source.abandoned(index);
+                        continue;
+                    }
                     positions += static_cast<long long>(result.moves.size());
                     source.done(index, std::move(result), count);
                 }

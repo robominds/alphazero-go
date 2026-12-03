@@ -750,7 +750,78 @@ static void test_queue_failures() {
     }
 }
 
+// A source over games 0..3 that sets game 2's drop flag at its first
+// progress report: the others finish with the records playSelfPlayGames
+// gives, game 2 is abandoned and never done, every game's reports cross a
+// new multiple of progressEvery each time, and only the finished games'
+// positions count.
+class DropSource : public GameSource {
+public:
+    int next() override {
+        const int k = next_.fetch_add(1);
+        return k < 4 ? k : -1;
+    }
+    void done(int index, GameRecord record, long long) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        assert(!records_.count(index));
+        records_[index] = std::move(record);
+    }
+    const std::atomic<bool>* dropFlag(int index) override { return &flags_[index]; }
+    void progress(int index, long long evaluations, double seconds) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        assert(seconds >= 0);
+        reports_[index].push_back(evaluations);
+        if (index == 2) flags_[2] = true;
+    }
+    void abandoned(int index) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        abandoned_.push_back(index);
+    }
+    void stop() override { stopped_ = true; }
+    std::map<int, GameRecord> records_;
+    std::map<int, std::vector<long long>> reports_;
+    std::vector<int> abandoned_;
+    std::atomic<bool> stopped_{false};
+private:
+    std::atomic<int> next_{0};
+    std::atomic<bool> flags_[4] = {};
+    std::mutex mutex_;
+};
+
+static void test_queue_drop_and_progress() {
+    const Network net(tinyNet(), 9);
+    const SelfPlayConfig sp = sliceConfig(false);
+    const std::vector<GameRecord> whole = playSelfPlayGames(net, sp, 77, 3, 0, 4, EngineRun{"naive", 1});
+    for (int workers : {1, 2}) {
+        DropSource source;
+        EngineRun run{"naive", workers};
+        run.progressEvery = 8;
+        SliceStats stats;
+        playSelfPlayQueue(net, sp, 77, 3, run, source, &stats);
+        assert(!source.stopped_);
+        assert(source.records_.size() == 3 && !source.records_.count(2));
+        long long positions = 0;
+        for (int i : {0, 1, 3}) {
+            assert(sameRecord(source.records_.at(i), whole[static_cast<size_t>(i)]));
+            positions += source.records_.at(i).positions();
+        }
+        assert(source.abandoned_.size() == 1 && source.abandoned_[0] == 2);
+        assert(stats.positions == positions);
+        for (int i = 0; i < 4; ++i) {
+            const std::vector<long long>& r = source.reports_.at(i);
+            assert(!r.empty());
+            long long lastMultiple = 0;
+            for (long long e : r) {
+                assert(e / 8 > lastMultiple);
+                lastMultiple = e / 8;
+            }
+        }
+        assert(source.reports_.at(2).size() == 1);   // dropped at its next evaluation
+    }
+}
+
 int main() {
+    test_queue_drop_and_progress();
     test_queue_equals_slices();
     test_queue_failures();
     test_slice_equals_part_of_whole();

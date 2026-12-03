@@ -16,7 +16,9 @@
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -47,6 +49,49 @@ struct EngineRun {
     int inferenceBatch = 256;
     CpuQos qos = CpuQos::Default;
     const std::atomic<bool>* cancel = nullptr;
+    // A queue's games report progress each time their evaluations cross a
+    // multiple of this (GameSource::progress); 0 means never.
+    long long progressEvery = 0;
+};
+
+// What a queue worker throws, inside a game, when that game's drop flag
+// (GameSource::dropFlag) was set: another engine took the game over. The
+// worker catches it and calls abandoned(i); it never stops the engine and
+// never calls source.stop(). Evaluations spent on a dropped game still
+// count in the engine's evaluation statistics; its positions do not count.
+struct GameDropped {};
+
+// What an evaluator wrapper keeps for the game its worker is playing: the
+// drop flag and the progress reports (every `every` evaluations, at most
+// one call per evaluate() even if a batch crosses several multiples, with
+// the seconds since begin() on a steady clock). Not thread-safe: one
+// worker's.
+class GameWatch {
+public:
+    void begin(const std::atomic<bool>* drop, long long every,
+               std::function<void(long long, double)> report) {
+        drop_ = drop;
+        every_ = every;
+        report_ = std::move(report);
+        crossed_ = 0;
+        start_ = std::chrono::steady_clock::now();
+    }
+    void end() { drop_ = nullptr; report_ = nullptr; every_ = 0; }
+    bool dropped() const { return drop_ && drop_->load(std::memory_order_relaxed); }
+    // The game now has `evaluations` evaluations.
+    void advance(long long evaluations) {
+        if (every_ <= 0 || !report_) return;
+        const long long multiples = evaluations / every_;
+        if (multiples <= crossed_) return;
+        crossed_ = multiples;
+        report_(evaluations,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count());
+    }
+private:
+    const std::atomic<bool>* drop_ = nullptr;
+    long long every_ = 0, crossed_ = 0;
+    std::function<void(long long, double)> report_;
+    std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
 };
 
 // What a slice throws when its EngineRun's cancel flag was set.
@@ -196,6 +241,21 @@ public:
     // Game `index` ended: its record and the positions its searches
     // evaluated. An exception stops the engine as a failed game does.
     virtual void done(int index, GameRecord record, long long evaluations) = 0;
+    // Asked once per game, after next(): a flag the worker watches for that
+    // game alone (null: none). Once it is set the game is dropped (a copy
+    // of it was taken over elsewhere): the worker throws GameDropped at the
+    // game's next evaluation, or, if the game just ended, does not report
+    // it, and calls abandoned(index) instead of done(). It must stay valid
+    // until then.
+    virtual const std::atomic<bool>* dropFlag(int index) { (void)index; return nullptr; }
+    // Game `index` has made `evaluations` evaluations, `seconds` after it
+    // started in this worker; called each time they cross a multiple of
+    // run.progressEvery.
+    virtual void progress(int index, long long evaluations, double seconds) {
+        (void)index; (void)evaluations; (void)seconds;
+    }
+    // The copy of game `index` was dropped: no done() for it.
+    virtual void abandoned(int index) { (void)index; }
     // A worker failed: from now on next() must return -1 at once, and
     // workers blocked in it must be woken.
     virtual void stop() = 0;

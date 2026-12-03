@@ -45,26 +45,32 @@ namespace {
 // unchanged (so the games are the same bits with or without it), counts
 // the positions evaluated, and stops the worker with SliceCancelled at
 // its next evaluation once the run's cancel flag or the engine's own stop
-// flag is set.
+// flag is set, and with GameDropped when the current game's drop flag is.
 class EngineEvaluator : public Evaluator {
 public:
-    EngineEvaluator(Evaluator& inner, const std::atomic<bool>* cancel, const std::atomic<bool>& stop)
-        : inner_(inner), cancel_(cancel), stop_(stop) {}
+    EngineEvaluator(Evaluator& inner, const std::atomic<bool>* cancel, const std::atomic<bool>& stop,
+                    GameWatch& watch)
+        : inner_(inner), cancel_(cancel), stop_(stop), watch_(watch) {}
     int boardSize() const override { return inner_.boardSize(); }
     int history() const override { return inner_.history(); }
     int maxBatch() const override { return inner_.maxBatch(); }
     void evaluate(const float* input, int B, float* logits, float* values) override {
         if ((cancel_ && cancel_->load(std::memory_order_relaxed)) || stop_.load(std::memory_order_relaxed))
             throw SliceCancelled();
+        if (watch_.dropped()) throw GameDropped();
         inner_.evaluate(input, B, logits, values);
         count_ += B;
+        watch_.advance(count_ - gameBase_);
     }
     long long count() const { return count_; }
+    // The next game's evaluations are counted from here.
+    void startGame() { gameBase_ = count_; }
 private:
     Evaluator& inner_;
     const std::atomic<bool>* cancel_;
     const std::atomic<bool>& stop_;
-    long long count_ = 0;
+    GameWatch& watch_;
+    long long count_ = 0, gameBase_ = 0;
 };
 
 // The games [first, first + count), in order, into records[i - first].
@@ -118,14 +124,33 @@ void playSelfPlayQueue(const Network& net, const SelfPlayConfig& sp, uint64_t se
     auto work = [&](int w) {
         try {
             setThreadQos(run.qos);
-            EngineEvaluator ev(evaluators.forWorker(w), run.cancel, stop);
+            GameWatch watch;
+            EngineEvaluator ev(evaluators.forWorker(w), run.cancel, stop, watch);
             while (!stop) {
                 const int i = source.next();
                 if (i < 0) break;
                 Rng rng(deriveSeed(seed, static_cast<uint64_t>(generation), kPhaseSelfPlay,
                                    static_cast<uint64_t>(i)));
                 const long long before = ev.count();
-                GameRecord record = playSelfPlayGame(ev, sp, rng);
+                ev.startGame();
+                watch.begin(source.dropFlag(i), run.progressEvery,
+                            [&source, i](long long n, double s) { source.progress(i, n, s); });
+                bool dropped = false;
+                GameRecord record;
+                try {
+                    record = playSelfPlayGame(ev, sp, rng);
+                    dropped = watch.dropped();
+                } catch (const GameDropped&) {
+                    dropped = true;
+                } catch (...) {
+                    watch.end();
+                    throw;
+                }
+                watch.end();
+                if (dropped) {
+                    source.abandoned(i);
+                    continue;
+                }
                 positions += record.positions();
                 source.done(i, std::move(record), ev.count() - before);
             }

@@ -166,6 +166,13 @@ public:
     // Game `index` ended: its result and the positions its searches
     // evaluated. An exception stops the engine as a failed game does.
     virtual void done(int index, ArenaGameResult result, long long evaluations) = 0;
+    // As GameSource::dropFlag, progress and abandoned (azgo/selfplay_slice.hpp);
+    // evaluations are both seats' together.
+    virtual const std::atomic<bool>* dropFlag(int index) { (void)index; return nullptr; }
+    virtual void progress(int index, long long evaluations, double seconds) {
+        (void)index; (void)evaluations; (void)seconds;
+    }
+    virtual void abandoned(int index) { (void)index; }
     // A worker failed: from now on next() must return -1 at once, and
     // workers blocked in it must be woken. It may be called more than once
     // (once per aborted worker), so it must be idempotent.

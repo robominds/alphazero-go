@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -898,6 +899,75 @@ static void test_arena_queue() {
     playArenaQueue({}, cfg, EngineRun{"naive", 1, 256}, none);
 }
 
+// The arena twin of the self-play drop test: wave index 2 is dropped at its
+// first progress report; the other games' results are playArenaGames's, and
+// only they count.
+class DropSource : public ArenaGameSource {
+public:
+    int next() override {
+        const int k = next_.fetch_add(1);
+        return k < 4 ? k : -1;
+    }
+    void done(int index, ArenaGameResult result, long long) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        assert(!results_.count(index));
+        results_[index] = std::move(result);
+    }
+    const std::atomic<bool>* dropFlag(int index) override { return &flags_[index]; }
+    void progress(int index, long long evaluations, double seconds) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        assert(seconds >= 0);
+        reports_[index].push_back(evaluations);
+        if (index == 2) flags_[2] = true;
+    }
+    void abandoned(int index) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        abandoned_.push_back(index);
+    }
+    void stop() override { stopped_ = true; }
+    std::map<int, ArenaGameResult> results_;
+    std::map<int, std::vector<long long>> reports_;
+    std::vector<int> abandoned_;
+    std::atomic<bool> stopped_{false};
+private:
+    std::atomic<int> next_{0};
+    std::atomic<bool> flags_[4] = {};
+    std::mutex mutex_;
+};
+
+static void test_arena_queue_drop_and_progress() {
+    Network a(tinyNet(), 11), b(tinyNet(), 22);
+    const ArenaConfig cfg = tinyArena();
+    const std::vector<ArenaGameRange> wave = {{ArenaPlayer::network(a), ArenaPlayer::network(b), 5, 0, 4}};
+    const std::vector<ArenaGameResult> expected = playArenaGames(wave, cfg, EngineRun{"naive", 1, 256});
+    for (int workers : {1, 2}) {
+        DropSource source;
+        EngineRun run{"naive", workers, 256};
+        run.progressEvery = 8;
+        SliceStats stats;
+        playArenaQueue(wave, cfg, run, source, &stats);
+        assert(!source.stopped_);
+        assert(source.results_.size() == 3 && !source.results_.count(2));
+        long long plies = 0;
+        for (int i : {0, 1, 3}) {
+            assert(source.results_.at(i).moves == expected[static_cast<size_t>(i)].moves);
+            plies += static_cast<long long>(source.results_.at(i).moves.size());
+        }
+        assert(source.abandoned_.size() == 1 && source.abandoned_[0] == 2);
+        assert(stats.positions == plies);
+        for (int i = 0; i < 4; ++i) {
+            const std::vector<long long>& r = source.reports_.at(i);
+            assert(!r.empty());
+            long long lastMultiple = 0;
+            for (long long e : r) {
+                assert(e / 8 > lastMultiple);
+                lastMultiple = e / 8;
+            }
+        }
+        assert(source.reports_.at(2).size() == 1);
+    }
+}
+
 // Ranges are checked as playMatch checks a match, before any game, except
 // that a range may hold an odd number of games (colours alternate with the
 // game's index in its match, not in the range).
@@ -938,6 +1008,7 @@ static void test_arena_workers() {
 }
 
 int main() {
+    test_arena_queue_drop_and_progress();
     test_gate();
     test_worker_evaluators_match_per_worker_loop();
     test_match_score();
