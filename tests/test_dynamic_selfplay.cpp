@@ -1052,7 +1052,8 @@ static void test_takeover_remote_victim() {
     const std::string count = std::to_string(takenOver(log.str()).size());
     assert(c.reports()[0].note == "took over " + count + "; gave up 0");
     assert(c.reports()[1].engine == "fake/naive" && c.reports()[1].note == "took over 0; gave up " + count);
-    assert(!contains(log.str(), "stream failed"));
+    // Every drop was acknowledged by its AZSD before the session ended.
+    assert(!contains(log.str(), "stream failed") && !contains(log.str(), "drop unacknowledged"));
     distributed_probe::reset();
 }
 
@@ -1076,7 +1077,40 @@ static void test_takeover_probe_abandoned() {
     assert(contains(log.str(), ": abandoned\n") && !contains(log.str(), "took over") &&
            !contains(log.str(), ": committed"));
     assert(c.reports()[1].slice.count == 12 && c.reports()[1].note.empty() && c.reports()[0].note.empty());
-    assert(!contains(log.str(), "stream failed"));
+    assert(!contains(log.str(), "stream failed") && !contains(log.str(), "drop unacknowledged"));
+    distributed_probe::reset();
+}
+
+// A taker whose session fails mid-takeover: a slow remote victim holds every
+// game, a fast remote taker joins with none left to start and takes games
+// over, and its first session fails once it has returned one kept record.
+// Its games in flight (taken over) go back to the queue and its shadows and
+// dropped copies end with it; the requeued games are played again (by the
+// retry, or by the victim on the session that dropped them, after their
+// AZSD), each exactly once, and the records are the failure-free ones.
+static void test_takeover_taker_fails() {
+    Fixture f("takeover_taker_fails");
+    longGames(f);
+    applyOverride(f.cfg, "selfplay_engines=fa/naive:1, fb/naive:1");
+    applyOverride(f.cfg, "tail_takeover=true");
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("fa/naive", 5 * kSlow);
+    distributed_probe::slowEngine("fb/naive", kSlow);
+    distributed_probe::delaySlice("fb/naive", 0.5);   // fa has every game by then
+    distributed_probe::failSession("fb/naive", 1, 1);
+    std::ostringstream log;
+    Coordinator c(f.cfg, f.runDir(),
+                  parseHostsText(f.fake("fa", "cpu_workers=12") + f.fake("fb", "cpu_workers=2"), "h"), &log);
+    c.preflight();
+    assert(sameRecords(f.play(c, 1), f.whole(1)));
+    checkBookkeeping(c, 12);
+    const SliceReport& victim = c.reports()[0];
+    const SliceReport& taker = c.reports()[1];
+    assert(victim.engine == "fa/naive" && contains(victim.note, "gave up ") && !contains(victim.note, "failed"));
+    assert(taker.engine == "fb/naive" && contains(taker.note, "1 failed stream, ") &&
+           !contains(taker.note, " 0 games requeued") && contains(taker.note, "took over "));
+    assert(contains(log.str(), "fb/naive's stream failed (fb: the connection dropped (test))"));
+    assert(!contains(log.str(), "drop unacknowledged") && !contains(log.str(), "fa/naive's stream failed"));
     distributed_probe::reset();
 }
 
@@ -1127,6 +1161,7 @@ int main() {
     test_takeover_local_slow_engine();
     test_takeover_remote_victim();
     test_takeover_probe_abandoned();
+    test_takeover_taker_fails();
     test_takeover_forced_assignment_never();
     std::printf("test_dynamic_selfplay: OK\n");
     return 0;

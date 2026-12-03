@@ -1166,8 +1166,8 @@ struct Coordinator::DynamicPhase {
     // QueueSource hands out.
     std::function<void(size_t k, const EngineRun& run, SliceStats* stats)> playLocal;
     // A game frame of remote engine k's session: checked with `check`
-    // (outside the mutex), then given to streamedBack.
-    std::function<void(size_t k, StreamChecker& check, const std::string& payload)> streamGame;
+    // (outside the mutex), then given to streamedBack; true if it was kept.
+    std::function<bool(size_t k, StreamChecker& check, const std::string& payload)> streamGame;
 
     std::vector<Engine> engines;   // the queue's engines, in order; the last is the fallback
     size_t listed = 0;             // the engines before the fallback
@@ -1257,13 +1257,14 @@ struct Coordinator::DynamicPhase {
         return true;
     }
 
-    // Under the mutex: engine k was handed game i (takeoverCopy: a takeover's
-    // or a probe's copy).
-    void handedOut(size_t k, int i, bool takeoverCopy = false) {
+    // Under the mutex: engine k was handed game i. Its copy starts on the
+    // pace board, unless it is a takeover's or a probe's (claimed: PaceBoard::claim
+    // started it).
+    void handedOut(size_t k, int i, bool claimed = false) {
         Engine& e = engines[k];
         if (e.first < 0) e.first = now();
         if (!takeover) return;
-        c.pace_.started(e.board, phaseId, i, takeoverCopy);
+        if (!claimed) c.pace_.started(e.board, phaseId, i, false);
         if (e.machine.local()) e.flags[i] = std::make_shared<std::atomic<bool>>(false);
     }
 
@@ -1329,11 +1330,11 @@ struct Coordinator::DynamicPhase {
     // mutex): counted and back if the session holds it; discarded if it is
     // no record (finishedCopy); refused if it was not asked of the session.
     template <class Record>
-    void streamedBack(size_t k, int i, bool late, Record record, long long positions, long long evaluations,
+    bool streamedBack(size_t k, int i, bool late, Record record, long long positions, long long evaluations,
                       std::vector<Record>& records) {
         std::lock_guard<std::mutex> lock(mutex);
         switch (finishedCopy(k, i, late)) {
-        case Back::NotRecord: return;
+        case Back::NotRecord: return false;
         case Back::NotAsked:
             throw SliceError("stream: game " + std::to_string(i) + " was not asked of this session");
         case Back::Record: break;
@@ -1341,6 +1342,7 @@ struct Coordinator::DynamicPhase {
         engines[k].report.stats.positions += positions;
         engines[k].report.stats.evaluations += evaluations;
         gameBack(k, i, std::move(record), evaluations, records);
+        return true;
     }
 
     // ---- tail takeover (each under the mutex) ----
@@ -1400,11 +1402,16 @@ struct Coordinator::DynamicPhase {
     // played while the holder keeps the game.
     int tryTakeover(size_t k) {
         if (!takeover || queue->queued() > 0) return -1;
-        const std::string& name = engines[k].board;
-        if (c.pace_.pending(name)) return -1;
-        const GameQueue::Takeover t = queue->takeOver(static_cast<int>(k), c.pace_.pace(name), now());
-        if (t.index < 0) return -1;
-        handedOut(k, t.index, true);
+        // The board's pending check, the queue's choice and the copy's start
+        // as one step: the other phase cannot start one on this engine between.
+        GameQueue::Takeover t;
+        const double at = now();
+        const int i = c.pace_.claim(engines[k].board, phaseId, [&](double pace) {
+            t = queue->takeOver(static_cast<int>(k), pace, at);
+            return t.index;
+        });
+        if (i < 0) return -1;
+        handedOut(k, i, true);
         if (t.probe) {
             shadowReports[{k, t.index}] = 0;
         } else {
@@ -1414,9 +1421,11 @@ struct Coordinator::DynamicPhase {
         return t.index;
     }
 
-    // Engine k's session ended (failed, or after `end`): its shadows end,
-    // and its dropped copies are let go, since the process is gone.
-    void sessionGone(size_t k) {
+    // Engine k's session ended (failed, or after `end`: clean): its shadows
+    // end, and its dropped copies are let go, since the process is gone. A
+    // clean end has had every AZSD (each comes before the end frame): one
+    // missing is noted, not passed over.
+    void sessionGone(size_t k, bool clean) {
         Engine& e = engines[k];
         if (!takeover) return;
         for (int i : queue->shadows(static_cast<int>(k))) {
@@ -1425,8 +1434,12 @@ struct Coordinator::DynamicPhase {
             c.pace_.ended(e.board, phaseId, i);
             probeNote(k, i, false);
         }
-        for (int i = 0; i < games; ++i)
-            if (queue->unacknowledged(static_cast<int>(k), i)) letGo(k, i);
+        for (int i = 0; i < games; ++i) {
+            if (!queue->unacknowledged(static_cast<int>(k), i)) continue;
+            if (clean)
+                note(e.spec.name() + ": session ended with game " + std::to_string(i) + "'s drop unacknowledged");
+            letGo(k, i);
+        }
         e.toSend.clear();
         e.toCheck.clear();
     }
@@ -1953,8 +1966,7 @@ struct Coordinator::DynamicPhase {
                             helloSeen = true;
                             wake.notify_all();
                         } else if (frame == gameFrame) {
-                            streamGame(k, check, payload);
-                            ++returned;
+                            if (streamGame(k, check, payload)) ++returned;   // a kept record
                         } else if (frame == 'P') {
                             // Checked always (it also shows the session is alive); used with takeover on.
                             const StreamProgress pr = check.progress(payload);
@@ -2073,7 +2085,7 @@ struct Coordinator::DynamicPhase {
                     if (takeover) c.pace_.ended(e.board, phaseId, i);
                     ++e.requeued;
                 }
-                sessionGone(k);
+                sessionGone(k, false);
                 wake.notify_all();
             }
             cleanupSession(*t, pattern, remoteJob, localJob);
@@ -2083,7 +2095,7 @@ struct Coordinator::DynamicPhase {
         {
             // Its AZSDs came before its end frame: nothing is left but in a bug.
             std::lock_guard<std::mutex> lock(mutex);
-            sessionGone(k);
+            sessionGone(k, true);
         }
         t->remove({remoteJob});
         std::filesystem::remove(localJob);
@@ -2292,7 +2304,8 @@ std::vector<GameRecord> Coordinator::playDynamic(int g, const std::string& netwo
     p.streamGame = [&](size_t k, StreamChecker& check, const std::string& payload) {
         StreamGame game = check.game(payload);
         const long long positions = game.late ? 0 : game.record.positions();
-        p.streamedBack(k, game.index, game.late, std::move(game.record), positions, game.evaluations, records);
+        return p.streamedBack(k, game.index, game.late, std::move(game.record), positions, game.evaluations,
+                              records);
     };
     std::vector<SliceReport> reports = p.run();
     assignment_.assign(static_cast<size_t>(games), "");
@@ -2440,7 +2453,8 @@ std::vector<MatchResult> Coordinator::playArena(const std::vector<ArenaMatchSpec
         p.streamGame = [&](size_t k, StreamChecker& check, const std::string& payload) {
             StreamArenaGame game = check.arenaGame(payload);
             const long long positions = static_cast<long long>(game.result.moves.size());
-            p.streamedBack(k, game.index, game.late, std::move(game.result), positions, game.evaluations, games);
+            return p.streamedBack(k, game.index, game.late, std::move(game.result), positions, game.evaluations,
+                                  games);
         };
         reports = p.run();
         // Each game was kept by wave index once (the queue and each
