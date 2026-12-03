@@ -152,7 +152,8 @@ struct Config {
     // was seen unreachable and has come back; 0 turns readmission off.
     double readmitSeconds = 300;
     // Tail takeover (dynamic waves and self-play): an idle engine replays a
-    // slow engine's last game and the first finisher's record is kept.
+    // slow engine's game from its start; the holder's copy is dropped and
+    // the taker's record is always the one kept.
     // Tunable on resume; false keeps today's behaviour exactly.
     bool tailTakeover = false;
     // Engines that join an arena wave only to take over its tail; same syntax

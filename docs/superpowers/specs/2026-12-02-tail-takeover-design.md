@@ -348,7 +348,10 @@ are uploaded at that point.
    baseline (the PC idle for about 1 h 50 min, the generation done at
    11:22). Use the tail notes and the takeover notes.
 5. Rollback: resume with `--set tail_takeover=false` on the same build, or
-   restore `hosts.r45` and resume with `bin-r45`.
+   restore `hosts.r45` and resume with `bin-r45`. Once the run has resumed
+   on the new build, its `config.cfg` has the `tail_takeover` and
+   `arena_tail_engines` lines, which `bin-r45` refuses as unknown keys:
+   delete both lines from the run's `config.cfg` before resuming with it.
 
 ## Calls made after the builder review (Claude's, 2026-12-02)
 
@@ -378,6 +381,12 @@ are uploaded at that point.
   never handed a game while an earlier copy of it there is dropped but not
   yet acknowledged. The queue tracks those copies. So no copy needs an
   identity beyond its index.
+- **Only a remote tail engine retires (final review call).** "If it fails:
+  it is retired for the wave" above applies to remote tail engines, whose
+  sessions fail and requeue their games as any remote engine's do. A
+  local tail engine whose backend fails stops the wave, as any local
+  engine's failure does today. Retiring a local engine safely would need
+  new requeue handling for local workers, which nothing else needs.
 
 ## Left to the builder
 

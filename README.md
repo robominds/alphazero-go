@@ -784,7 +784,12 @@ per phase: the tail's length, from the moment no unstarted game was left
 to the last game back, and the games taken over in it. Each engine's note
 in `selfplay-engines.csv` and `arena-engines.csv` adds `took over N; gave
 up M`. `selfplay-games.csv` and `arena-games.csv` already name the engine
-that finished each game, which for a taken-over game is the taker.
+that finished each game, which for a taken-over game is the taker. In
+those two engine manifests, `positions` counts only the games an engine
+kept. `evaluations` differs by where the engine runs: a local engine's
+include those its dropped copies made (they come from its evaluators), a
+remote engine's do not (each game's evaluations arrive with its record,
+and a dropped copy's are discarded with it).
 
 `arena_tail_engines` (needs `arena_allocation = dynamic`) names engines
 that are not arena engines (an item also in `arena_engines` is refused).
@@ -794,9 +799,10 @@ has no unstarted game left, and only if the self-play phase running beside
 the wave (with `pipeline = on`) has none either, so it never takes the PC
 or the Studio GPU away from self-play's bulk. From then on it is an engine
 of the wave: it takes over games, and it plays games a failed session
-sends back to the queue. If its sessions fail, it retires for the wave
-(whatever `selfplay_fallback` says) and is not readmitted. It is never
-the fallback engine. With `tail_takeover = false` tail engines never
+sends back to the queue. A remote tail engine whose sessions fail retires
+for the wave (whatever `selfplay_fallback` says) and is not readmitted.
+A local tail engine whose backend fails stops the wave, as any local
+engine's failure does. A tail engine is never the fallback engine. With `tail_takeover = false` tail engines never
 join.
 
 Tail engines are meant for runs with `selfplay_allocation = dynamic`. Only

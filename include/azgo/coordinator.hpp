@@ -544,7 +544,10 @@ std::string manifestPath(const std::string& runDir);
 // The fingerprint is always quoted (a metal one holds commas); a note is
 // quoted when it holds a comma or a quote. Rows of g and later are dropped
 // first, so a redone generation leaves one set of rows. seconds is, like
-// log.csv's timings, not part of a run's byte-identity.
+// log.csv's timings, not part of a run's byte-identity. With tail takeover,
+// positions counts the engine's kept games only; a local engine's
+// evaluations include its dropped copies' (they come from its evaluators),
+// a remote engine's do not (they come with each kept record).
 void writeManifest(const std::string& runDir, int g, const std::vector<SliceReport>& reports);
 
 // runDir/selfplay-games.csv: which engine played each game, written with
