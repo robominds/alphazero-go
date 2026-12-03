@@ -52,7 +52,13 @@
 // abandons (the game stays with its holder, still eligible). A game is
 // taken over at most once; an abandoned probe does not count. A taker
 // waits until each takeover or shadow of its own has reported
-// kMinReports times, so takeovers go one at a time. A copy the caller
+// kMinReports times, so takeovers go one at a time. A taker defers
+// (kWait) to another engine with a free slot whose pace, passed to
+// takeOver or resolveProbe within kPaceFreshSeconds, could take the game
+// too and is clearly faster (pace x kTakeoverMargin below the taker's);
+// a taker of unknown pace defers to any such engine that could take it,
+// so a slower engine does not strand a game a faster idle one would
+// play. A copy the caller
 // drops (dropCopy) stays unacknowledged until its engine confirms it, and
 // that engine is not handed the game again before then.
 //
@@ -73,6 +79,7 @@ public:
     static constexpr int kMinReports = 2;            // a candidate's reports, a probe's before its decision
     static constexpr int kMinSample = 5;             // finished games longer than p, for L(p)
     static constexpr double kTakeoverMargin = 1.25;  // T x margin < R
+    static constexpr double kPaceFreshSeconds = 300; // a pace passed this recently is known
 
     // A takeover: the game, its holder, and whether it is only a probe
     // (a shadow; the holder keeps the game). index == kWait: none.
@@ -176,6 +183,7 @@ private:
         double latencySum = 0;
         int latencyCount = 0, finished = 0;
         int tookOver = 0, gaveUp = 0;
+        double pace = -1, paceAt = 0;   // the last pace passed to takeOver/resolveProbe, and when
         std::deque<int> forced;           // forced mode: its queued games, in order
     };
     Engine& at(int engine);
@@ -190,6 +198,9 @@ private:
     double timeLeft(const Copy& c) const;
     // T: a fresh copy's time at this pace, L0 x secondsPerEvaluation.
     double freshTime(double secondsPerEvaluation) const;
+    // Whether `engine`, at this pace (negative: unknown), leaves the game
+    // `index` of `holder`, with `left` seconds left there, to a faster idle engine.
+    bool defers(int engine, double secondsPerEvaluation, int index, int holder, double left, double now) const;
 
     std::vector<Engine> engines_;
     std::set<int> pending_;     // queued, lowest first

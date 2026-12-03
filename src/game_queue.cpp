@@ -222,9 +222,23 @@ double GameQueue::freshTime(double secondsPerEvaluation) const {
     return lengthSum_ / static_cast<double>(lengths_.size()) * secondsPerEvaluation;
 }
 
+bool GameQueue::defers(int engine, double secondsPerEvaluation, int index, int holder, double left,
+                       double now) const {
+    for (int f = 0; f < engines(); ++f) {
+        const Engine& other = at(f);
+        if (f == engine || f == holder || other.retired || occupied(other) >= other.concurrency) continue;
+        if (other.pace < 0 || now - other.paceAt > kPaceFreshSeconds) continue;   // not known now
+        if (unacknowledged(f, index) || !(freshTime(other.pace) * kTakeoverMargin < left)) continue;   // could not take it
+        if (secondsPerEvaluation < 0 || other.pace * kTakeoverMargin < secondsPerEvaluation) return true;
+    }
+    return false;
+}
+
 GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation, double now) {
     const Takeover none;
     Engine& e = at(engine);
+    e.pace = secondsPerEvaluation;
+    e.paceAt = now;
     if (!takeover_ || forcedMode_ || done() || e.retired || queued() > 0) return none;
     if (occupied(e) >= e.concurrency || lengths_.empty()) return none;
     // One at a time: each takeover or shadow here has reported enough.
@@ -252,7 +266,9 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
     }
     if (best < 0) return none;
     if (secondsPerEvaluation < 0) {
-        // Unknown pace: a probe. The holder keeps the game.
+        // Unknown pace: a probe, unless a known faster idle engine could take it.
+        // The holder keeps the game.
+        if (defers(engine, secondsPerEvaluation, best, from, bestLeft, now)) return none;
         Copy& shadow = e.shadows[best];
         shadow.start = now;
         shadow.takeover = true;
@@ -260,6 +276,7 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
         return {best, from, true};
     }
     if (!(freshTime(secondsPerEvaluation) * kTakeoverMargin < bestLeft)) return none;
+    if (defers(engine, secondsPerEvaluation, best, from, bestLeft, now)) return none;
     Engine& holder = at(from);
     holder.inFlight.erase(best);
     ++holder.gaveUp;
@@ -272,8 +289,10 @@ GameQueue::Takeover GameQueue::takeOver(int engine, double secondsPerEvaluation,
     return {best, from, false};
 }
 
-GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double secondsPerEvaluation, double) {
+GameQueue::Takeover GameQueue::resolveProbe(int engine, int index, double secondsPerEvaluation, double now) {
     Engine& e = at(engine);
+    e.pace = secondsPerEvaluation;
+    e.paceAt = now;
     auto it = e.shadows.find(index);
     if (it == e.shadows.end())
         throw std::logic_error("GameQueue: engine " + std::to_string(engine) + " resolved a probe of game " +

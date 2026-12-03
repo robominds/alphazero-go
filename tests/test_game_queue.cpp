@@ -590,6 +590,80 @@ static void test_requeue_after_taker_fails() {
     assert(q.takenOverBy(1) == 1 && q.givenUpBy(0) == 1);
 }
 
+// A slower taker leaves the game to a faster engine with a free slot whose
+// pace is known (passed within kPaceFreshSeconds) and could take it.
+static void test_defers_to_faster_idle_engine() {
+    // Engine 2 asks (pace 1) before game 6 is a candidate; then engine 1
+    // (pace 6) would take it over, but engine 2 is idle and faster.
+    auto scene = [](double pace2) {
+        GameQueue q = tailScene(7, {1, 1, 1});
+        q.progress(0, 6, 100, 1000);
+        assert(q.takeOver(2, pace2, 2000).index == GameQueue::kWait);   // no candidate yet
+        q.progress(0, 6, 200, 2000);                                     // R = 8000
+        return q;
+    };
+    {
+        GameQueue q = scene(1);
+        assert(q.takeOver(1, 6, 2050).index == GameQueue::kWait);   // 1 x 1.25 < 6: defer
+        assert(q.takeOver(1, -1, 2050).index == GameQueue::kWait);  // nor probe: engine 2 could take it
+        assert(q.held(0) == std::vector<int>({6}) && q.shadowOf(6) == -1);
+        const GameQueue::Takeover t = q.takeOver(2, 1, 2060);
+        assert(t.index == 6 && t.from == 0 && !t.probe);
+    }
+    {
+        // A pace passed more than kPaceFreshSeconds ago is not known.
+        GameQueue q = scene(1);
+        assert(q.takeOver(1, 6, 2000 + GameQueue::kPaceFreshSeconds + 1).index == 6);
+    }
+    {
+        // Not clearly faster (5 x 1.25 >= 6): no deferral.
+        GameQueue q = scene(5);
+        assert(q.takeOver(1, 6, 2050).index == 6);
+    }
+    {
+        // A known engine that could not take it (9000 x 1.25 >= 8000) does
+        // not stop a probe.
+        GameQueue q = scene(9);
+        const GameQueue::Takeover t = q.takeOver(1, -1, 2050);
+        assert(t.index == 6 && t.probe);
+    }
+    {
+        // An unknown pace is no reason to defer.
+        GameQueue q = scene(-1);
+        assert(q.takeOver(1, 6, 2050).index == 6);
+    }
+    {
+        // A pace passed to resolveProbe counts too. Engine 0 holds games 6
+        // and 7 (R = 8000 each); engine 2 probes 6 and commits at pace 1,
+        // which leaves it a free slot; engine 1 then defers on game 7.
+        GameQueue q = tailScene(8, {2, 1, 2});
+        report(q, 0, 6, 200, 2000);
+        report(q, 0, 7, 200, 2000);
+        assert(q.takeOver(2, -1, 2050).index == 6);
+        report(q, 2, 6, 100, 900);
+        assert(q.resolveProbe(2, 6, 1, 2950).index == 6);
+        assert(q.takeOver(1, 6, 2960).index == GameQueue::kWait);
+        assert(q.takeOver(2, 1, 2970).index == 7);
+    }
+}
+
+// The faster engine has no free slot (or is retired): no deferral.
+static void test_no_deferral_when_faster_engine_busy() {
+    GameQueue q = tailScene(8, {1, 1, 1});   // engine 0 holds 6, engine 1 holds 7
+    q.progress(0, 6, 100, 1000);
+    assert(q.takeOver(1, 0.001, 2000).index == GameQueue::kWait);   // full, but its pace is recorded
+    q.progress(0, 6, 200, 2000);
+    const GameQueue::Takeover t = q.takeOver(2, 6, 2050);
+    assert(t.index == 6 && t.from == 0);
+    // A retired engine is not deferred to.
+    GameQueue s = tailScene(7, {1, 1, 1, 1});
+    s.progress(0, 6, 100, 1000);
+    assert(s.takeOver(1, 0.001, 2000).index == GameQueue::kWait);
+    s.retire(1);
+    s.progress(0, 6, 200, 2000);
+    assert(s.takeOver(2, 6, 2050).index == 6);
+}
+
 static void test_takeover_counts_and_emptied_at() {
     GameQueue q(8, {2, 1, 1});
     q.setHandoutRule(false);
@@ -622,6 +696,7 @@ struct SimEngine {
     std::string name;
     double rmax, sat;
     int concurrency;   // dynamic only
+    bool tailOnly = false;   // takes no game from the queue, only takes over (an arena tail engine)
 };
 
 struct SimResult {
@@ -633,9 +708,10 @@ struct SimResult {
 // reports its progress every `reportEvery` evaluations; with `takeover`,
 // an engine with a free slot and nothing queued calls takeOver with its
 // pace: seconds per evaluation of one game at its load n, n / R(n), or
-// unknown (a probe) with nothing in flight. A probe is resolved at its
-// second report with the pace at the load then. Drops are acknowledged at
-// once.
+// unknown (a probe) with nothing in flight. A shadow plays at its engine's
+// load like any game (n counts it), and is resolved at its kMinReports-th
+// report with the engine's pace at its load then. Drops are acknowledged
+// at once. A tail-only engine takes no game from the queue, only takes over.
 struct SimTail {
     double reportEvery = 0;
     bool takeover = false;
@@ -697,7 +773,8 @@ static SimResult simulate(const std::vector<SimEngine>& engines, const std::vect
     auto ask = [&] {
         if (!queue) return;
         for (size_t e = 0; e < E; ++e)
-            for (int i; (i = queue->take(static_cast<int>(e), now)) >= 0;) start(e, i, false);
+            if (!engines[e].tailOnly)
+                for (int i; (i = queue->take(static_cast<int>(e), now)) >= 0;) start(e, i, false);
         if (!takeover) return;
         for (size_t e = 0; e < E; ++e) {
             if (queue->queued() > 0 || queue->inFlight(static_cast<int>(e)) >= engines[e].concurrency) continue;
@@ -900,59 +977,104 @@ static void test_simulation() {
     }
 }
 
-// Generation 13's engines, at the tail of a 1000-game phase, with and
-// without takeover. The tail is the phase's end minus emptiedAt(). The PC
-// either plays a game much faster at light load (sat 8) or not at all
-// faster (sat 128).
+// Generation 13's engines at the tail of a 1000-game phase, with and
+// without takeover, over a fixed list of seeds. The tail is the phase's end
+// minus emptiedAt(). The PC either plays a game much faster at light load
+// (sat 8) or not at all faster (sat 128).
+
+struct TailRun {
+    double emptied = 0, phase = 0, tail = 0;
+    int commits = 0, abandons = 0;
+};
+
+// One phase: every game finishes exactly once; takeover changes nothing
+// before the queue empties (checked by the caller).
+static TailRun runTail(const std::vector<SimEngine>& engines, const std::vector<double>& cost, bool takeover,
+                       bool print) {
+    std::vector<int> concurrency;
+    for (const SimEngine& e : engines) concurrency.push_back(e.concurrency);
+    GameQueue q(static_cast<int>(cost.size()), concurrency);
+    q.setTakeover(takeover);
+    SimTail t;
+    t.reportEvery = 10 * 1600;
+    t.takeover = takeover;
+    const SimResult r = simulate(engines, cost, nullptr, &q, &t);
+    assert(q.done() && q.finishedGames() == static_cast<int>(cost.size()));
+    for (int n : t.finishes) assert(n == 1);
+    TailRun out;
+    out.emptied = q.emptiedAt();
+    assert(out.emptied > 0);
+    out.phase = r.phase;
+    out.tail = r.phase - out.emptied;
+    for (size_t e = 0; e < engines.size(); ++e) {
+        out.commits += t.commits[e];
+        out.abandons += t.abandons[e];
+    }
+    if (print && takeover)
+        for (size_t e = 0; e < engines.size(); ++e)
+            std::printf("      %-17s took over %3d (probes committed %3d, abandoned %3d), gave up %3d\n",
+                        engines[e].name.c_str(), q.takenOverBy(static_cast<int>(e)), t.commits[e],
+                        t.abandons[e], q.givenUpBy(static_cast<int>(e)));
+    return out;
+}
+
+static std::vector<double> tailCosts(int games, uint64_t seed) {
+    Rng rng(seed);
+    std::vector<double> cost;
+    for (int i = 0; i < games; ++i) cost.push_back(std::round(300000 + 700000 * rng.uniform()));
+    return cost;
+}
+
+static std::vector<SimEngine> generation13(double pcSat, bool pcTailOnly) {
+    return {{"pc/cuda16", 4100, pcSat, 128, pcTailOnly},
+            {"local/coreml_gpu", 2700, 32, 64},
+            {"local/ane", 600, 16, 16},
+            {"mini1/ane", 300, 8, 8},
+            {"mini2/ane", 400, 8, 8}};
+}
+
 static void test_tail_takeover_simulation() {
     const int G = 1000;
-    // Seed 20261202, the first tried, gives a 29.3 % cut at pc sat 8; seed 1,
-    // the next, gives 42.0 % (seeds 1-7: 36-46 %).
-    Rng rng(1);
-    std::vector<double> cost;
-    for (int i = 0; i < G; ++i) cost.push_back(std::round(300000 + 700000 * rng.uniform()));
-    std::printf("tail takeover: %d games of 300k-1M evaluations, progress every 16000\n", G);
+    std::printf("tail takeover: %d games of 300k-1M evaluations, progress every 16000, seeds 1-8\n", G);
     for (const double pcSat : {8.0, 128.0}) {
-        const std::vector<SimEngine> engines = {{"pc/cuda16", 4100, pcSat, 128},
-                                                {"local/coreml_gpu", 2700, 32, 64},
-                                                {"local/ane", 600, 16, 16},
-                                                {"mini1/ane", 300, 8, 8},
-                                                {"mini2/ane", 400, 8, 8}};
-        std::vector<int> concurrency;
-        for (const SimEngine& e : engines) concurrency.push_back(e.concurrency);
-        double phase[2], tailLength[2], emptied[2];
-        for (int on = 0; on < 2; ++on) {
-            GameQueue q(G, concurrency);
-            q.setTakeover(on == 1);
-            SimTail t;
-            t.reportEvery = 10 * 1600;
-            t.takeover = on == 1;
-            const SimResult r = simulate(engines, cost, nullptr, &q, &t);
-            // (a) Every game finishes exactly once.
-            assert(q.done() && q.finishedGames() == G);
-            for (int n : t.finishes) assert(n == 1);
-            emptied[on] = q.emptiedAt();
-            assert(emptied[on] > 0);
-            phase[on] = r.phase;
-            tailLength[on] = r.phase - emptied[on];
-            std::printf("  pc sat %3.0f, takeover %-3s: emptied %6.0f s, phase %6.0f s, tail %6.0f s\n", pcSat,
-                        on ? "on" : "off", emptied[on], phase[on], tailLength[on]);
-            if (on)
-                for (size_t e = 0; e < engines.size(); ++e)
-                    std::printf("    %-17s took over %3d (probes committed %3d, abandoned %3d), gave up %3d\n",
-                                engines[e].name.c_str(), q.takenOverBy(static_cast<int>(e)), t.commits[e],
-                                t.abandons[e], q.givenUpBy(static_cast<int>(e)));
+        const std::vector<SimEngine> engines = generation13(pcSat, false);
+        double cutSum = 0, cutMin = 1;
+        int seeds = 0;
+        for (uint64_t seed = 1; seed <= 8; ++seed) {
+            const std::vector<double> cost = tailCosts(G, seed);
+            const TailRun off = runTail(engines, cost, false, false);
+            const TailRun on = runTail(engines, cost, true, seed == 1);
+            assert(off.emptied == on.emptied);
+            const double cut = 1 - on.tail / off.tail;
+            std::printf("    pc sat %3.0f seed %d: tail %6.0f s -> %6.0f s (%5.1f%% shorter), phase %6.0f s -> %6.0f s "
+                        "(%+.2f%%), probes committed %d, abandoned %d\n",
+                        pcSat, static_cast<int>(seed), off.tail, on.tail, 100 * cut, off.phase, on.phase,
+                        100 * (on.phase / off.phase - 1), on.commits, on.abandons);
+            cutSum += cut;
+            cutMin = std::min(cutMin, cut);
+            ++seeds;
+            // No light-load gain: the phase no longer than without takeover, within 1 %.
+            if (pcSat == 128.0) assert(on.phase <= 1.01 * off.phase);
         }
-        // Takeover changes nothing before the queue empties.
-        assert(emptied[0] == emptied[1]);
-        std::printf("  pc sat %3.0f: tail %.1f%% shorter, phase %.2f%% shorter\n", pcSat,
-                    100 * (1 - tailLength[1] / tailLength[0]), 100 * (1 - phase[1] / phase[0]));
-        // (b) A fast light load: the tail at least 30 % shorter. No light-load
-        // gain: the phase no longer than without takeover, within 1 %.
-        if (pcSat == 8.0)
-            assert(tailLength[1] <= 0.7 * tailLength[0]);
-        else
-            assert(phase[1] <= 1.01 * phase[0]);
+        std::printf("  pc sat %3.0f: tail cut mean %.1f%%, worst %.1f%%\n", pcSat, 100 * cutSum / seeds, 100 * cutMin);
+        // A fast light load: the tail at least 30 % shorter on average, and
+        // at least 15 % shorter on every seed.
+        if (pcSat == 8.0) assert(cutSum / seeds >= 0.30 && cutMin >= 0.15);
+    }
+    // The PC as a tail-only engine (as with arena_tail_engines): it plays no
+    // game until the queue empties, so its pace is unknown at first and it
+    // can only probe. A probe at its light load must commit.
+    {
+        const std::vector<SimEngine> engines = generation13(8.0, true);
+        const std::vector<double> cost = tailCosts(G, 1);
+        const TailRun off = runTail(engines, cost, false, false);
+        const TailRun on = runTail(engines, cost, true, true);
+        assert(off.emptied == on.emptied);
+        std::printf("    pc tail-only, sat 8, seed 1: tail %6.0f s -> %6.0f s (%5.1f%% shorter), probes committed %d, "
+                    "abandoned %d\n",
+                    off.tail, on.tail, 100 * (1 - on.tail / off.tail), on.commits, on.abandons);
+        assert(on.commits >= 1);
+        assert(on.phase <= off.phase);
     }
 }
 
@@ -976,6 +1098,8 @@ int main() {
     test_unacked_copy_blocks_take();
     test_requeue_after_taker_fails();
     test_takeover_counts_and_emptied_at();
+    test_defers_to_faster_idle_engine();
+    test_no_deferral_when_faster_engine_busy();
     test_simulation();
     test_tail_takeover_simulation();
     std::printf("test_game_queue: OK\n");
