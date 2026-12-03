@@ -283,7 +283,12 @@ public:
     // the whole wave and every network of it; notes read "generation g arena
     // wave w", an engine retires for the wave (and is readmitted as in
     // playDynamic), the reports are dynamic, and writeArenaGamesManifest
-    // records who played each game.
+    // records who played each game. With tail_takeover = true, each engine
+    // of arena_tail_engines joins the wave once it has no unstarted game
+    // left and the self-play phase beside it (if any) has none either: it
+    // takes over games (and takes requeued ones) as any engine of the wave,
+    // retires for the wave when its sessions fail (never readmitted), and
+    // its report's note starts with "tail engine".
     std::vector<MatchResult> playArena(const std::vector<ArenaMatchSpec>& wave, const ArenaConfig& cfg);
     // The slices of every wave since beginArena, wave by wave, in list order.
     const std::vector<SliceReport>& arenaReports() const { return arenaReports_; }
@@ -452,6 +457,12 @@ private:
     // an id of its own.
     PaceBoard pace_;
     std::atomic<int> phaseIds_{0};
+    // The running self-play phase's unstarted games (playDynamic's queue,
+    // updated under its mutex after each take or requeue), or -1 when none
+    // runs: an arena wave's tail engines (arena_tail_engines) join only
+    // while it is at most 0, so they never take the bulk of self-play's
+    // machines.
+    std::atomic<int> selfplayUnstarted_{-1};
     int arenaGeneration_ = 0, arenaWave_ = 0;
     std::vector<SliceReport> arenaReports_;
     std::vector<ArenaGameResult> arenaGames_;
@@ -518,6 +529,9 @@ void slowProbe(const std::string& engine, double seconds);
 // and a remote engine's stream when it runs in process
 // (useInProcessTransport). 0: not slowed.
 void slowEngine(const std::string& engine, double secondsPerEvaluation);
+// Tail takeover: arena waves see this many unstarted self-play games, in
+// place of the coordinator's own count, until reset().
+void selfplayUnstarted(int games);
 void reset();
 } // namespace distributed_probe
 

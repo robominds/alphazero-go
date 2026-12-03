@@ -4,7 +4,8 @@
 // coordinator playing an arena wave's slices on several engines, merged
 // back by game index into exactly the results playMatches gives; and the
 // same with arena_allocation = dynamic, a wave's games streamed from one
-// queue, with its failures, fallback, readmission and manifests.
+// queue, with its failures, fallback, readmission and manifests, and the
+// tail engines that join such a wave at its tail (tail_takeover).
 //
 // Mark Castelluccio, with assistance from Claude (Anthropic).
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1041,6 +1043,144 @@ static void test_calibration_wave_dynamic() {
     distributed_probe::reset();
 }
 
+// ---- tail engines (tail_takeover = true, arena_tail_engines) ----------------------
+// The arena engine A is slowed, the tail engine B is not. Where both are
+// local/naive, slowEngine slows the first item of the name (A), and the
+// reports (A's, then B's) tell them apart. Every engine here is naive, so
+// the results are one engine's whoever plays or takes over a game.
+
+static constexpr double kSlow = 0.001;   // seconds slept per evaluation: many times a plain one
+
+// The gating wave of test_dynamic_arena_equals_static.
+static std::vector<ArenaMatchSpec> gatingWave(const Network& a, const Network& b) {
+    return {{ArenaPlayer::network(a), ArenaPlayer::network(b), 8, 801}};
+}
+
+static Config tailConfig(const std::string& engines) {
+    Config c = dynamicConfig(engines);
+    applyOverride(c, "tail_takeover=true");
+    applyOverride(c, "arena_tail_engines=local/naive:1");
+    return c;
+}
+
+// The games of a log's "took over game I from E" notes.
+static std::vector<int> takenOver(const std::string& log) {
+    std::vector<int> out;
+    const std::string mark = "took over game ";
+    for (size_t at = log.find(mark); at != std::string::npos; at = log.find(mark, at + 1))
+        out.push_back(std::atoi(log.c_str() + at + mark.size()));
+    return out;
+}
+
+// B joins only once the wave has no unstarted game (A, with a slot for
+// every game, starts them all at once), and then only takes over: every
+// game it plays is one it took over, so its first handout came after the
+// queue emptied. The results are one engine's.
+static void test_arena_tail_engine_joins_at_tail() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::slowEngine("local/naive", 5 * kSlow);   // A
+    Dir dir("tail_joins");
+    std::ostringstream log;
+    Coordinator coordinator(tailConfig("local/naive:1"), dir.file("run"),
+                            parseHostsText("local cpu_workers=8\n", "h"), &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    const std::string text = log.str();
+    const size_t joined = text.find("note: generation 7 arena wave 1: local/naive joins the wave's tail\n");
+    assert(joined != std::string::npos);
+    assert(joined < text.find("took over game ") && joined < text.find("probe of game "));
+    const std::vector<int> games = takenOver(text);
+    assert(!games.empty());
+    const std::string count = std::to_string(games.size());
+    const std::vector<SliceReport>& reports = coordinator.arenaReports();
+    assert(reports.size() == 2);
+    assert(reports[0].note == "took over 0; gave up " + count);
+    assert(reports[1].engine == "local/naive" && reports[1].note == "tail engine; took over " + count + "; gave up 0");
+    assert(reports[1].slice.count == static_cast<int>(games.size()));
+    distributed_probe::reset();
+}
+
+// While the self-play phase beside the wave has unstarted games (held above
+// 0 by the hook), B does not join, though the wave has none left; once it
+// has none, B joins.
+static void test_arena_tail_waits_for_selfplay() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::slowEngine("local/naive", 20 * kSlow);   // A: the wave lasts well past the release
+    distributed_probe::selfplayUnstarted(1);
+    Dir dir("tail_waits");
+    SharedLog buf;
+    std::ostream log(&buf);
+    Coordinator coordinator(tailConfig("local/naive:1"), dir.file("run"),
+                            parseHostsText("local cpu_workers=8\n", "h"), &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    const std::string join = "note: generation 7 arena wave 1: local/naive joins the wave's tail\n";
+    bool early = true;
+    std::thread release([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // three of the wave's polls
+        early = contains(buf.str(), join);
+        distributed_probe::selfplayUnstarted(0);
+    });
+    const std::vector<MatchResult> results = coordinator.playArena(wave, cfg);
+    release.join();
+    assert(!early && contains(buf.str(), join));
+    checkWave(coordinator, results, wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    assert(coordinator.arenaReports().size() == 2 && contains(coordinator.arenaReports()[1].note, "tail engine"));
+    distributed_probe::reset();
+}
+
+// A's session fails once it has returned a game, after B joined (A, with a
+// slot for every game, starts them all at once, so B joins at the start):
+// its games in flight go back to the queue, and B, idle, plays them as any
+// engine would. B joined with no unstarted game left, so every game it
+// played and did not take over is a requeued one. The results are complete
+// and one engine's. (B may have every game back before A's failure is
+// counted, which then counts as only the stream's ending: the failure shows
+// in A's log, which the wave keeps.)
+static void test_arena_tail_takes_requeued_games() {
+    const Network a(tinyNet(), 61), b(tinyNet(), 62);
+    ArenaConfig cfg = tinyArena();
+    cfg.maxMoves = 0;
+    const std::vector<ArenaMatchSpec> wave = gatingWave(a, b);
+    distributed_probe::reset();
+    distributed_probe::useInProcessTransport(true);
+    distributed_probe::slowEngine("fake/naive", 5 * kSlow);   // A
+    Dir dir("tail_requeued");
+    restoreFake(dir);
+    std::ostringstream log;
+    Coordinator coordinator(tailConfig("fake/naive:1"), dir.file("run"),
+                            parseHostsText("local cpu_workers=8\nfake exe=" + fakeExe(dir) + " workdir=" +
+                                               dir.file("remote") + " cpu_workers=8\n",
+                                           "h"),
+                            &log);
+    coordinator.preflight();
+    coordinator.beginArena(7);
+    distributed_probe::failSession("fake/naive", 1, 1);
+    checkWave(coordinator, coordinator.playArena(wave, cfg), wave, cfg);
+    checkDynamicReports(coordinator, 0, 1, 8);
+    const std::string text = log.str();
+    assert(contains(text, "note: generation 7 arena wave 1: local/naive joins the wave's tail\n"));
+    assert(contains(readText(dir.file("run/arena-work/gen_0007_w1/fake_naive.log")),
+                    "azgo: stream, attempt 1 failed: fake: the connection dropped (test)"));
+    const std::vector<SliceReport>& reports = coordinator.arenaReports();
+    assert(reports.size() == 2 && reports[0].engine == "fake/naive");
+    const SliceReport& tail = reports[1];
+    assert(tail.engine == "local/naive" && tail.note.rfind("tail engine", 0) == 0);
+    assert(tail.slice.count > static_cast<int>(takenOver(text).size()));
+    distributed_probe::reset();
+}
+
 int main() {
     test_arena_job_round_trip();
     test_arena_result_round_trip();
@@ -1058,6 +1198,9 @@ int main() {
     test_arena_readmit_after_lost_connection();
     test_dynamic_arena_manifests();
     test_calibration_wave_dynamic();
+    test_arena_tail_engine_joins_at_tail();
+    test_arena_tail_waits_for_selfplay();
+    test_arena_tail_takes_requeued_games();
     std::printf("test_distributed_arena: OK\n");
     return 0;
 }

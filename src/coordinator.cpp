@@ -270,6 +270,8 @@ double gEndTimeout = kEndTimeout;
 double gReadmitSeconds = -1;              // < 0: the config's readmit_seconds
 std::map<std::string, double> gSlowProbes;
 std::map<std::string, double> gSlowEngines;   // engine -> seconds per evaluation
+bool gSelfplayUnstartedSet = false;
+int gSelfplayUnstarted = -1;
 
 enum class ProbeFailure { None, Exit, Timeout, Corrupt };
 
@@ -334,6 +336,12 @@ std::vector<std::string> probeForced(int g) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     auto it = gForced.find(g);
     return it == gForced.end() ? std::vector<std::string>() : it->second;
+}
+// The self-play phase's unstarted games as arena waves see them: `real`,
+// unless the test hook holds another count.
+int probeSelfplayUnstarted(int real) {
+    std::lock_guard<std::mutex> lock(gProbeMutex);
+    return gSelfplayUnstartedSet ? gSelfplayUnstarted : real;
 }
 
 } // namespace
@@ -1123,6 +1131,12 @@ std::vector<GameRecord> Coordinator::play(int g, const std::string& networkPath,
 // a local worker's abandon or late finish, or the session's end
 // acknowledges it. A finished copy that is not the game's holder is never a
 // record: discarded, not counted, not an error.
+//
+// Tail engines (an arena wave's arena_tail_engines, with tail takeover on):
+// inactive until the phase has no unstarted game left and the self-play
+// phase beside it (selfplayUnstarted_) has none either; then each joins as
+// an engine of the phase, so it takes over games and takes requeued ones.
+// One whose sessions fail retires for the phase and is never readmitted.
 struct Coordinator::DynamicPhase {
     static constexpr double kDynamicPoll = 0.5;
     static constexpr double kProbePoll = 0.05;   // a waiting engine looking for its probe's answer
@@ -1130,7 +1144,7 @@ struct Coordinator::DynamicPhase {
     struct Engine {
         EngineSpec spec;
         MachineSettings machine;
-        bool active = false;      // the fallback engine is inactive until it joins
+        bool active = false;      // the fallback and tail engines are inactive until they join
         int concurrency = 1;
         SliceReport report;
         double first = -1, last = 0;   // first handout, last game back (phase seconds)
@@ -1169,8 +1183,11 @@ struct Coordinator::DynamicPhase {
     // (outside the mutex), then given to streamedBack; true if it was kept.
     std::function<bool(size_t k, StreamChecker& check, const std::string& payload)> streamGame;
 
-    std::vector<Engine> engines;   // the queue's engines, in order; the last is the fallback
+    // The queue's engines, in order: the listed ones, the fallback, then the
+    // tail engines. Each engine's number in the queue is its index here.
+    std::vector<Engine> engines;
     size_t listed = 0;             // the engines before the fallback
+    size_t nextTail = 0;           // the next tail engine to join (engines.size(): none left)
     std::mutex mutex;
     std::condition_variable wake;
     std::unique_ptr<GameQueue> queue;
@@ -1191,9 +1208,11 @@ struct Coordinator::DynamicPhase {
 
     // The engines: every item of `list` with a share, in list order; their
     // default concurrency follows the share. Then the fallback engine,
-    // inactive. `forced` (a test hook): the engine of each game, by name.
+    // inactive, and with tail takeover on (tail_takeover, not forced) every
+    // item of `tailList`, inactive, its share ignored. `forced` (a test hook):
+    // the engine of each game, by name.
     DynamicPhase(Coordinator& coordinator, PhaseKind phaseKind, int count, const std::vector<EngineSpec>& list,
-                 const std::vector<std::string>& forced)
+                 const std::vector<std::string>& forced, const std::vector<EngineSpec>& tailList = {})
         : c(coordinator), kind(phaseKind), games(count) {
         const int cores = resolveWorkers(0);
         for (const Slice& s : assignGames(list, games)) {
@@ -1212,6 +1231,15 @@ struct Coordinator::DynamicPhase {
             f.concurrency = dynamicWorkers(f.machine, f.spec.backend, games, games, cores);
             engines.push_back(f);
         }
+        nextTail = engines.size();
+        if (c.cfg_.tailTakeover && forced.empty())
+            for (const EngineSpec& spec : tailList) {
+                Engine t;
+                t.spec = spec;
+                t.machine = c.hosts_.settings(spec.machine);
+                t.concurrency = dynamicWorkers(t.machine, spec.backend, games, games, cores);
+                engines.push_back(t);
+            }
         std::vector<int> concurrency;
         for (size_t k = 0; k < listed; ++k) concurrency.push_back(engines[k].concurrency);
         if (!forced.empty()) {
@@ -1241,9 +1269,35 @@ struct Coordinator::DynamicPhase {
     }
 
     bool anyRemote() const {
-        for (size_t k = 0; k < listed; ++k)
-            if (!engines[k].machine.local()) return true;
+        for (const Engine& e : engines)
+            if (!e.machine.local()) return true;
         return false;
+    }
+
+    bool tail(size_t k) const { return k > listed; }
+
+    // Under the mutex: engine k (the fallback, or a tail engine) joins the
+    // queue as its number k. The fallback, until it joins, holds its number
+    // there retired, so that the tail engines' numbers are theirs.
+    void joinQueue(size_t k) {
+        if (static_cast<size_t>(queue->engines()) == listed && k > listed)
+            queue->retire(queue->addEngine(engines[listed].concurrency));
+        if (static_cast<size_t>(queue->engines()) > k) queue->readmit(static_cast<int>(k));
+        else if (queue->addEngine(engines[k].concurrency) != static_cast<int>(k))
+            throw std::logic_error("DynamicPhase: engine " + std::to_string(k) + "'s number in the queue");
+    }
+
+    // Under the mutex, after a take or a requeue: a self-play phase's
+    // unstarted games, for the arena waves' tail engines.
+    void unstartedChanged() {
+        if (kind == kSelfPlayPhase) c.selfplayUnstarted_ = queue->queued();
+    }
+
+    // Whether a tail engine may join now (under the mutex): tail takeover
+    // on, no unstarted game here, and none in a self-play phase beside this.
+    bool tailMayJoin() const {
+        return takeover && nextTail < engines.size() && queue->queued() == 0 &&
+               probeSelfplayUnstarted(c.selfplayUnstarted_) <= 0;
     }
 
     double now() const {
@@ -1263,6 +1317,7 @@ struct Coordinator::DynamicPhase {
     void handedOut(size_t k, int i, bool claimed = false) {
         Engine& e = engines[k];
         if (e.first < 0) e.first = now();
+        unstartedChanged();
         if (!takeover) return;
         if (!claimed) c.pace_.started(e.board, phaseId, i, false);
         if (e.machine.local()) e.flags[i] = std::make_shared<std::atomic<bool>>(false);
@@ -1635,7 +1690,8 @@ struct Coordinator::DynamicPhase {
             return;
         }
         for (;;) {
-            if (c.cfg_.selfplayFallback == "stop")
+            // A tail engine only helps: it retires whatever selfplay_fallback says.
+            if (c.cfg_.selfplayFallback == "stop" && !tail(k))
                 throw SliceError(e.spec.name() + " failed twice (" + reason + "); selfplay_fallback = stop");
             // selfplay_fallback = local: the engine sits out the rest of the
             // phase, or until its machine is back; the other engines play
@@ -1650,7 +1706,7 @@ struct Coordinator::DynamicPhase {
             note(e.spec.name() + " retired for this " + scope + " (" + reason +
                  "); the other engines play its games; from here on results differ in the last bits from a "
                  "run without the failure");
-            if (!gone || c.cfg_.readmitSeconds <= 0 || forcedMode) return;
+            if (!gone || c.cfg_.readmitSeconds <= 0 || forcedMode || tail(k)) return;
             std::string recorded, fingerprint;   // the engine's fingerprint before, and its machine's now
             {
                 std::lock_guard<std::mutex> lock(c.fingerprintsMutex_);
@@ -2085,6 +2141,7 @@ struct Coordinator::DynamicPhase {
                     if (takeover) c.pace_.ended(e.board, phaseId, i);
                     ++e.requeued;
                 }
+                unstartedChanged();
                 sessionGone(k, false);
                 wake.notify_all();
             }
@@ -2127,7 +2184,8 @@ struct Coordinator::DynamicPhase {
 
     // The phase, its parts set (and workDir made, when an engine is
     // remote): every engine on its thread until every game is back, the
-    // fallback engine joining once every listed engine has retired. Returns
+    // fallback engine joining once every listed engine has retired, and each
+    // tail engine once tailMayJoin(). Returns
     // the reports of the engines that played, in queue order; throws the
     // first failure by engine order, SliceCancelled once cancel() was called.
     std::vector<SliceReport> run() {
@@ -2135,7 +2193,8 @@ struct Coordinator::DynamicPhase {
         if (anyRemote() && (jobBytes.empty() || networks.empty()))
             throw std::logic_error("DynamicPhase: a remote engine but no job or networks");
         std::map<std::string, std::set<std::string>> keep;
-        for (size_t k = 0; k < listed; ++k) {
+        for (size_t k = 0; k < engines.size(); ++k) {
+            if (k == listed) continue;   // the fallback: set up if it joins
             Engine& e = engines[k];
             e.report.planned = e.report.engine = e.spec.name();
             e.report.dynamic = true;
@@ -2162,8 +2221,9 @@ struct Coordinator::DynamicPhase {
             try {
                 for (size_t k = 0; k < listed; ++k) threads.emplace_back([this, k] { runEngine(k); });
                 // Until every game is back or the phase failed; the
-                // fallback engine joins once every listed engine has retired.
-                // cancel() stops it as a failure would (within a poll).
+                // fallback engine joins once every listed engine has retired,
+                // a tail engine once it may (tailMayJoin). cancel() stops it
+                // as a failure would (within a poll).
                 while (!queue->done() && !stop) {
                     if (c.cancel_) {
                         stop = true;
@@ -2178,12 +2238,21 @@ struct Coordinator::DynamicPhase {
                         f.report.dynamic = true;
                         f.report.fingerprint = engineFingerprint(f.spec.backend);
                         f.report.build = shortBuildId();
-                        if (queue->addEngine(f.concurrency) != static_cast<int>(listed))
-                            throw std::logic_error("playDynamic: the fallback engine's number");
+                        joinQueue(listed);
                         fallbackJoined = true;
                         lock.unlock();
                         note("every engine retired; " + f.spec.name() + " plays the remaining games");
                         threads.emplace_back([this] { runEngine(listed); });
+                        lock.lock();
+                        continue;
+                    }
+                    if (tailMayJoin()) {
+                        const size_t k = nextTail++;
+                        joinQueue(k);
+                        engines[k].active = true;
+                        lock.unlock();
+                        note(engines[k].spec.name() + " joins the " + scope + "'s tail");
+                        threads.emplace_back([this, k] { runEngine(k); });
                         lock.lock();
                         continue;
                     }
@@ -2249,6 +2318,7 @@ struct Coordinator::DynamicPhase {
             if (e.retired) note += std::string(note.empty() ? "" : "; ") + "retired";
             if (!note.empty() && !e.why.empty()) note += ": " + e.why;
             if (k == listed) note = "fallback: every engine retired";
+            if (tail(k)) note = "tail engine" + (note.empty() ? "" : "; " + note);
             const int took = queue->takenOverBy(static_cast<int>(k)), gave = queue->givenUpBy(static_cast<int>(k));
             if (took > 0 || gave > 0)
                 note += std::string(note.empty() ? "" : "; ") + "took over " + std::to_string(took) + "; gave up " +
@@ -2264,6 +2334,13 @@ std::vector<GameRecord> Coordinator::playDynamic(int g, const std::string& netwo
                                                  const SelfPlayConfig& sp, int games) {
     if (cancel_) throw SliceCancelled();
     DynamicPhase p(*this, kSelfPlayPhase, games, cfg_.selfplayEngines, probeForced(g));
+    // The arena waves beside this phase see its unstarted games (the phase
+    // updates the count) until it ends, however it ends.
+    struct Unstarted {
+        std::atomic<int>& count;
+        ~Unstarted() { count = -1; }
+    } unstarted{selfplayUnstarted_};
+    selfplayUnstarted_ = p.queue->queued();
     p.label = "generation " + std::to_string(g);
     p.scope = "generation";
     char base[32];
@@ -2354,7 +2431,7 @@ std::vector<MatchResult> Coordinator::playArena(const std::vector<ArenaMatchSpec
     bool anyRemote = false;
     if (dynamic) {
         phase = std::make_unique<DynamicPhase>(*this, kArenaPhase, total, cfg_.arenaEngines,
-                                               std::vector<std::string>{});
+                                               std::vector<std::string>{}, cfg_.arenaTailEngines);
         anyRemote = phase->anyRemote();
     } else {
         assigned = assignGames(cfg_.arenaEngines, total);
@@ -3110,10 +3187,17 @@ void slowEngine(const std::string& engine, double secondsPerEvaluation) {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     gSlowEngines[engine] = secondsPerEvaluation;
 }
+void selfplayUnstarted(int games) {
+    std::lock_guard<std::mutex> lock(gProbeMutex);
+    gSelfplayUnstartedSet = true;
+    gSelfplayUnstarted = games;
+}
 void reset() {
     std::lock_guard<std::mutex> lock(gProbeMutex);
     gFailures.clear();
     gSlowEngines.clear();
+    gSelfplayUnstartedSet = false;
+    gSelfplayUnstarted = -1;
     gReadmitSeconds = -1;
     gSlowProbes.clear();
     gSessionFailures.clear();

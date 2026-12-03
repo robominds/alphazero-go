@@ -744,6 +744,76 @@ removed. The details:
 `readmit_seconds = 0` turns readmission off. Static phases are unchanged:
 a machine that drops out of one falls back for the rest of the phase.
 
+**Tail takeover**
+([design](docs/superpowers/specs/2026-12-02-tail-takeover-design.md)).
+Once a dynamic phase has no unstarted game left, its last games can sit on
+a slow engine while a fast one idles. Two keys, both off by default and
+tunable on resume, let the fast engine take them:
+
+```
+tail_takeover = true
+arena_tail_engines = pc/cuda16:1, local/coreml_gpu:1
+```
+
+With `tail_takeover = false` (the default) nothing changes: a run is
+byte-identical to one from before the key existed, except that its
+`config.cfg` gains the lines `tail_takeover = false` and
+`arena_tail_engines = ` (an older binary refuses them as unknown, so
+rolling back means deleting them first). With `true`, in dynamic
+self-play and dynamic arena waves, an engine with a free slot and no
+unstarted game left may take over a game another engine is still playing.
+It replays the game from its start, with the same seed. The holder's copy
+is dropped, and the taker's copy is the one kept. A game is taken over
+only when the taker is predicted to finish its fresh copy well before the
+holder finishes (its time for a game, times 1.25, below the holder's time
+left), measured from each engine's reported progress. An engine whose
+pace is not known yet first plays a probe: a shadow copy while the holder
+keeps the game, committed or abandoned once the shadow has reported its
+pace. A game moves at most once, and a recorded (forced) assignment never
+takes over. The log says what happened:
+
+```
+note: generation 13: pc/cuda16 took over game 812 from mini1/ane (5230 evaluations in; predicted 1.9h left there, 0.3h here)
+note: generation 13: probe of game 790 on local/coreml_gpu: abandoned
+note: generation 13: tail 41 min (no unstarted game from 9620 s; 7 games taken over)
+```
+
+The first is one takeover, with what the rule saw. The second is a probe
+that did not pass the rule (`committed` when it did). The third comes once
+per phase: the tail's length, from the moment no unstarted game was left
+to the last game back, and the games taken over in it. Each engine's note
+in `selfplay-engines.csv` and `arena-engines.csv` adds `took over N; gave
+up M`. `selfplay-games.csv` and `arena-games.csv` already name the engine
+that finished each game, which for a taken-over game is the taker.
+
+`arena_tail_engines` (needs `arena_allocation = dynamic`) names engines
+that are not arena engines (an item also in `arena_engines` is refused).
+Its items carry shares, as `arena_engines`' do, but the share is ignored.
+A tail engine joins an arena wave only at its tail. It joins once the wave
+has no unstarted game left, and only if the self-play phase running beside
+the wave (with `pipeline = on`) has none either, so it never takes the PC
+or the Studio GPU away from self-play's bulk. From then on it is an engine
+of the wave: it takes over games, and it plays games a failed session
+sends back to the queue. If its sessions fail, it retires for the wave
+(whatever `selfplay_fallback` says) and is not readmitted. It is never
+the fallback engine. With `tail_takeover = false` tail engines never
+join.
+
+```
+note: generation 13 arena wave 1: pc/cuda16 joins the wave's tail
+```
+
+Its row in `arena-engines.csv` has a note that starts with `tail engine`,
+for example `tail engine; took over 3; gave up 0`.
+
+**What stays exact with tail takeover.** The kept record of a game is the
+taker's copy, which replays the game from its start with the same seed,
+whatever happened to the dropped copy. So with engines of one arithmetic a
+run's records and results do not change by a bit, and with mixed
+arithmetic they are exact given the recorded assignment, as for any
+dynamic phase. This is scheduling only: the search, training and gating
+are unchanged.
+
 ### The Core ML engines (16-bit, Neural Engine and GPU)
 
 A Mac has two more processors that can evaluate the network: the Apple
