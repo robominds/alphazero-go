@@ -1040,7 +1040,7 @@ static void test_takeover_remote_victim() {
     applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
     applyOverride(f.cfg, "tail_takeover=true");
     distributed_probe::useInProcessTransport(true);
-    distributed_probe::slowEngine("fake/naive", kSlow);
+    distributed_probe::slowEngine("fake/naive", 5 * kSlow);   // its games last well past the join, whatever the sleeps
     distributed_probe::delaySlice("local/naive", 0.5);   // the remote has every game by then
     std::ostringstream log;
     Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake", "cpu_workers=12"), "h"), &log);
@@ -1065,8 +1065,8 @@ static void test_takeover_probe_abandoned() {
     applyOverride(f.cfg, "selfplay_engines=local/naive:1, fake/naive:2");
     applyOverride(f.cfg, "tail_takeover=true");
     distributed_probe::useInProcessTransport(true);
-    distributed_probe::slowEngine("fake/naive", kSlow);
-    distributed_probe::slowEngine("local/naive", 8 * kSlow);
+    distributed_probe::slowEngine("fake/naive", 5 * kSlow);   // as in test_takeover_remote_victim
+    distributed_probe::slowEngine("local/naive", 40 * kSlow);
     distributed_probe::delaySlice("local/naive", 0.5);
     std::ostringstream log;
     Coordinator c(f.cfg, f.runDir(), parseHostsText(f.fake("fake", "cpu_workers=12"), "h"), &log);
