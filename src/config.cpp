@@ -542,16 +542,26 @@ void checkConsistency(const Config& cfg) {
                               " is a fixed count, but arena waves differ in size (one opponent's games, "
                               "several opponents', a promotion's or the calibrations'), so arena_engines "
                               "takes weights (:W) only");
-    // arena_tail_engines: they only exist in dynamic waves, and an engine
-    // already in arena_engines is not a separate tail engine.
+    // arena_tail_engines: they only exist in dynamic waves, which only
+    // arena_engines start; an engine already in arena_engines, or listed
+    // twice, is not a separate tail engine.
     if (!cfg.arenaTailEngines.empty() && cfg.arenaAllocation != "dynamic")
         throw ConfigError("arena_tail_engines needs arena_allocation = dynamic: tail engines join only a "
                           "streamed wave, as a static wave has no tail to take over");
-    for (const EngineSpec& t : cfg.arenaTailEngines)
+    if (!cfg.arenaTailEngines.empty() && cfg.arenaEngines.empty())
+        throw ConfigError("arena_tail_engines needs arena_engines: with none, the arena plays locally, "
+                          "with no streamed wave for tail engines to join");
+    for (size_t i = 0; i < cfg.arenaTailEngines.size(); ++i) {
+        const EngineSpec& t = cfg.arenaTailEngines[i];
+        for (size_t j = 0; j < i; ++j)
+            if (cfg.arenaTailEngines[j].name() == t.name())
+                throw ConfigError("arena_tail_engines: " + t.name() + " is listed twice; each tail engine "
+                                  "is one engine");
         for (const EngineSpec& e : cfg.arenaEngines)
             if (t.name() == e.name())
                 throw ConfigError("arena_tail_engines: " + t.name() + " is also in arena_engines; a tail "
                                   "engine must be one the wave does not already use");
+    }
 }
 
 } // namespace azgo

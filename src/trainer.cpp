@@ -1295,7 +1295,7 @@ void Trainer::prepareForThreads() {
     // thread-safe: that first call happens here, before the two halves of an
     // iteration run, whenever training or an engine may use BLAS.
     bool blas = cpuBackendName(cfg_.backend) == "blas";
-    for (const std::vector<EngineSpec>* list : {&cfg_.selfplayEngines, &cfg_.arenaEngines})
+    for (const std::vector<EngineSpec>* list : {&cfg_.selfplayEngines, &cfg_.arenaEngines, &cfg_.arenaTailEngines})
         for (const EngineSpec& e : *list) blas = blas || e.backend == "blas";
     if (blas) makeBackend("blas", 1);
 }

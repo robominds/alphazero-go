@@ -1538,6 +1538,9 @@ struct Coordinator::DynamicPhase {
         return workDir + "/" + engineFile + ".log";
     }
 
+    static long long recordPositions(const GameRecord& r) { return r.positions(); }
+    static long long recordPositions(const ArenaGameResult& r) { return static_cast<long long>(r.moves.size()); }
+
     // ---- a local engine: a pool of workers taking games from the queue ----
     // Source is the play loop's source interface and Record its games'
     // record (GameSource and GameRecord for self-play); records go to
@@ -1581,7 +1584,11 @@ struct Coordinator::DynamicPhase {
             std::lock_guard<std::mutex> lock(p_.mutex);
             // Not held but asked: no record. Not asked at all: gameBack refuses it.
             if (p_.finishedCopy(k_, index, false) == Back::NotRecord) return;
+            // Only a kept record's positions count, as a remote engine's do
+            // (the play loop's own count includes copies discarded here).
+            const long long positions = recordPositions(record);
             p_.gameBack(k_, index, std::move(record), evaluations, records_);
+            p_.engines[k_].report.stats.positions += positions;
         }
         void stop() override {
             // A worker failed: the phase fails with it.
@@ -1612,7 +1619,7 @@ struct Coordinator::DynamicPhase {
         SliceStats stats;
         playLocal(k, run, &stats);
         std::lock_guard<std::mutex> lock(mutex);
-        e.report.stats.positions = stats.positions;
+        // positions: counted by the source, kept records only.
         e.report.stats.evaluations = stats.evaluations;
     }
 
@@ -1909,11 +1916,13 @@ struct Coordinator::DynamicPhase {
         // After a readmission every game may be back by the time the session
         // would start (the readmission's notes, the clearing of the earlier
         // sessions and the machine's preparation take time): then it does
-        // not start. A phase's first sessions and their retries start as
-        // they always have, their hello recording the engine's fingerprint
-        // and build even when every game is back.
+        // not start. Likewise a tail engine's, which joins near the end and
+        // has nothing to record if the wave ends first. A phase's first
+        // sessions and their retries start as they always have, their hello
+        // recording the engine's fingerprint and build even when every game
+        // is back.
         auto nothingLeft = [&] {
-            if (e.readmissions == 0) return false;
+            if (e.readmissions == 0 && !tail(k)) return false;
             std::lock_guard<std::mutex> lock(mutex);
             return queue->done();
         };
@@ -2005,7 +2014,7 @@ struct Coordinator::DynamicPhase {
                             std::lock_guard<std::mutex> lock(mutex);
                             busy = queue->inFlight(static_cast<int>(k)) > 0;
                         }
-                        if (busy) fail("no game for " + std::to_string(static_cast<int>(m.timeout)) + " s");
+                        if (busy) fail("no frame for " + std::to_string(static_cast<int>(m.timeout)) + " s");
                     }
                     continue;
                 }

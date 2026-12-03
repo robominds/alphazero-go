@@ -868,7 +868,7 @@ static void test_config_tail_takeover() {
     assert(contains(configToString(d), "\nreadmit_seconds = 300\ntail_takeover = false\narena_tail_engines = \n"));
     const Config old = parseConfigText("filters = 96\n", "old.cfg");
     assert(!old.tailTakeover && old.arenaTailEngines.empty());
-    Config c = parseConfigText("arena_allocation = dynamic\ntail_takeover = true\n"
+    Config c = parseConfigText("arena_engines = mini1/ane:1\narena_allocation = dynamic\ntail_takeover = true\n"
                                "arena_tail_engines = pc/cuda16:1, local/coreml_gpu:5\n", "t.cfg");
     assert(c.tailTakeover && c.arenaTailEngines.size() == 2);
     assert(c.arenaTailEngines[0].machine == "pc" && c.arenaTailEngines[0].backend == "cuda16");
@@ -898,8 +898,21 @@ static void test_config_tail_takeover() {
                 contains(err.what(), "arena_engines");
     }
     assert(threw);
+    // A tail engine listed twice is refused, by name.
+    applyOverride(k, "arena_tail_engines=local/coreml_gpu:1, pc/cuda16:1, local/coreml_gpu:2");
+    threw = false;
+    try {
+        checkConsistency(k);
+    } catch (const ConfigError& err) {
+        threw = contains(err.what(), "arena_tail_engines") && contains(err.what(), "local/coreml_gpu") &&
+                contains(err.what(), "twice");
+    }
+    assert(threw);
+    applyOverride(k, "arena_tail_engines=local/coreml_gpu:1, pc/cuda16:1");
+    checkConsistency(k);
     // Tail engines only exist in dynamic waves.
     Config s;
+    applyOverride(s, "arena_engines=local/metal:1");
     applyOverride(s, "arena_tail_engines=pc/cuda:1");
     threw = false;
     try {
@@ -910,6 +923,16 @@ static void test_config_tail_takeover() {
     assert(threw);
     applyOverride(s, "arena_allocation=dynamic");
     checkConsistency(s);
+    // ... which only arena_engines start: without them the tail engines
+    // would sit unused, so they are refused.
+    applyOverride(s, "arena_engines=");
+    threw = false;
+    try {
+        checkConsistency(s);
+    } catch (const ConfigError& err) {
+        threw = contains(err.what(), "arena_tail_engines needs arena_engines");
+    }
+    assert(threw);
 }
 
 int main() {
