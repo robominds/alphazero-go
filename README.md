@@ -799,6 +799,13 @@ sends back to the queue. If its sessions fail, it retires for the wave
 the fallback engine. With `tail_takeover = false` tail engines never
 join.
 
+Tail engines are meant for runs with `selfplay_allocation = dynamic`. Only
+dynamic self-play tells the arena how many of its games are unstarted.
+Beside static self-play, a tail engine joins as soon as the wave has none.
+At the start, a tail engine's machine is checked as an arena engine's is,
+so an alias the hosts file lacks is refused. If the machine does not
+answer, its tail engines sit out, even with `selfplay_fallback = stop`.
+
 ```
 note: generation 13 arena wave 1: pc/cuda16 joins the wave's tail
 ```

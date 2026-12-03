@@ -426,15 +426,24 @@ std::string Coordinator::remoteDir(const MachineSettings& m) const {
 std::string Coordinator::keyFor(const std::string& alias) const {
     for (const EngineSpec& e : cfg_.selfplayEngines)
         if (e.machine == alias) return "selfplay_engines";
+    for (const EngineSpec& e : cfg_.arenaEngines)
+        if (e.machine == alias) return "arena_engines";
+    for (const EngineSpec& e : cfg_.arenaTailEngines)
+        if (e.machine == alias) return "arena_tail_engines";
     return "arena_engines";
 }
 
 void Coordinator::unreachable(const std::string& alias, const std::string& why) {
-    if (cfg_.selfplayFallback == "stop")
+    // A machine only of arena_tail_engines only helps: its tail engines
+    // sit out (they retire as they would after failed sessions).
+    const bool tailOnly = keyFor(alias) == "arena_tail_engines";
+    if (cfg_.selfplayFallback == "stop" && !tailOnly)
         throw ConfigError(keyFor(alias) + ": " + alias + " is unreachable (" + why +
                           "); with selfplay_fallback = stop the run cannot start");
     unreachable_.insert(alias);
-    if (log_) {
+    if (log_ && tailOnly) {
+        *log_ << "warning: " << alias << " unreachable (" << why << "); its tail engines sit out\n";
+    } else if (log_) {
         *log_ << "warning: " << alias << " unreachable (" << why << "); its slices fall back to ";
         // The engine of each list that lists the machine.
         std::string engines;
@@ -450,9 +459,13 @@ void Coordinator::unreachable(const std::string& alias, const std::string& why) 
 }
 
 void Coordinator::preflight() {
-    // Every engine of both lists, self-play's first.
+    // The arena's engines: arena_engines, and arena_tail_engines, which
+    // play in the same waves and are checked as they are.
+    std::vector<EngineSpec> arenaList = cfg_.arenaEngines;
+    arenaList.insert(arenaList.end(), cfg_.arenaTailEngines.begin(), cfg_.arenaTailEngines.end());
+    // Every engine of both phases, self-play's first.
     std::vector<EngineSpec> all = cfg_.selfplayEngines;
-    all.insert(all.end(), cfg_.arenaEngines.begin(), cfg_.arenaEngines.end());
+    all.insert(all.end(), arenaList.begin(), arenaList.end());
     // metal and coreml_gpu on one Mac share its GPU, where Metal's passes
     // starve Core ML's (spec 2026-10-24, "Measured"): say so once per machine.
     if (log_) {
@@ -492,12 +505,12 @@ void Coordinator::preflight() {
         return n;
     };
     const int metalHubs = hubs(cfg_.selfplayEngines, "metal"), cudaHubs = hubs(cfg_.selfplayEngines, "cuda");
-    const int metalArena = hubs(cfg_.arenaEngines, "metal") * arenaWaveNetworks(cfg_);
-    const int cudaArena = hubs(cfg_.arenaEngines, "cuda") * arenaWaveNetworks(cfg_);
+    const int metalArena = hubs(arenaList, "metal") * arenaWaveNetworks(cfg_);
+    const int cudaArena = hubs(arenaList, "cuda") * arenaWaveNetworks(cfg_);
     // cuda16 hubs are checked on their own (a local/cuda beside a
     // local/cuda16 on one GPU is not a case this checks together).
     const int cuda16Hubs = hubs(cfg_.selfplayEngines, "cuda16");
-    const int cuda16Arena = hubs(cfg_.arenaEngines, "cuda16") * arenaWaveNetworks(cfg_);
+    const int cuda16Arena = hubs(arenaList, "cuda16") * arenaWaveNetworks(cfg_);
     const MachineSettings local = hosts_.settings("local");
     const int batch = local.inferenceBatch > 0 ? local.inferenceBatch : cfg_.inferenceBatch;
     if (batch < cfg_.mctsBatch)
@@ -562,7 +575,7 @@ void Coordinator::preflight() {
     // never one of them, so only the engines' hubs count.
 #ifdef AZ_USE_COREML
     for (const char* backend : {"ane", "coreml_gpu"}) {
-        const int sp = hubs(cfg_.selfplayEngines, backend), arena = hubs(cfg_.arenaEngines, backend) * arenaWaveNetworks(cfg_);
+        const int sp = hubs(cfg_.selfplayEngines, backend), arena = hubs(arenaList, backend) * arenaWaveNetworks(cfg_);
         std::vector<GpuHubs> together;
         if (sp > 0) together.push_back({sp, kInferenceSlots, batch});
         if (arena > 0) together.push_back({arena, 1, batch});

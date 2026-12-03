@@ -1181,6 +1181,40 @@ static void test_arena_tail_takes_requeued_games() {
     distributed_probe::reset();
 }
 
+// Preflight checks arena_tail_engines as it does arena_engines: an alias
+// the hosts file lacks is refused at the start, not at the first wave. A
+// machine only of arena_tail_engines that does not answer only warns, even
+// with selfplay_fallback = stop: its tail engines sit out.
+static void test_preflight_checks_tail_engines() {
+    {
+        Dir dir("tail_preflight_alias");
+        Config c = dynamicConfig("local/naive:1");
+        applyOverride(c, "tail_takeover=true");
+        applyOverride(c, "arena_tail_engines=mini9/naive:1");
+        Coordinator coordinator(c, dir.file("run"), fakeHosts(dir), nullptr);
+        std::string error = "accepted";
+        try {
+            coordinator.preflight();
+        } catch (const ConfigError& e) {
+            error = e.what();
+        }
+        assert(contains(error, "mini9") && contains(error, "hosts file"));
+    }
+    {
+        Dir dir("tail_preflight_down");
+        Config c = dynamicConfig("local/naive:1");
+        c.selfplayFallback = "stop";
+        applyOverride(c, "tail_takeover=true");
+        applyOverride(c, "arena_tail_engines=fake/naive:1");
+        const HostsFile hosts = fakeHosts(dir);
+        fs::remove(fakeExe(dir));
+        std::ostringstream log;
+        Coordinator coordinator(c, dir.file("run"), hosts, &log);
+        coordinator.preflight();
+        assert(contains(log.str(), "warning: fake unreachable (") && contains(log.str(), "); its tail engines sit out\n"));
+    }
+}
+
 int main() {
     test_arena_job_round_trip();
     test_arena_result_round_trip();
@@ -1201,6 +1235,7 @@ int main() {
     test_arena_tail_engine_joins_at_tail();
     test_arena_tail_waits_for_selfplay();
     test_arena_tail_takes_requeued_games();
+    test_preflight_checks_tail_engines();
     std::printf("test_distributed_arena: OK\n");
     return 0;
 }
